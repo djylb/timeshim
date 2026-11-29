@@ -44,9 +44,18 @@ functions that take a clock, with the names and semantics of `time`:
 | `Sleep(ctx, c, d)`              | `time.Sleep`, ending early with `ctx`  |
 | `After(c, d)`                   | `time.After`                           |
 | `NewTimer(c, d)`                | `time.NewTimer`                        |
+| `NewTimerAt(c, at)`, `(*ChanTimer).ResetAt(at)` | `time.NewTimer`, `Reset` with an absolute target |
+| `AfterFuncAt(c, at, f)`, `ResetAt(c, t, at)` | `time.AfterFunc`, `Reset` with an absolute target |
 | `NewTicker(c, d)`               | `time.NewTicker`                       |
 | `WithDeadline`, `WithTimeout`   | `context.WithDeadline`, `WithTimeout`  |
 | `WithDeadlineCause`, `WithTimeoutCause` | `context.WithDeadlineCause`, `WithTimeoutCause` |
+
+Use the `At` forms to arm a timer for a deadline rather than converting it
+with `deadline.Sub(c.Now())`. On a `Fake` the deadline itself becomes the
+target, so an `Advance` that runs between reading `Now` and arming the timer
+cannot delay it, and advancing exactly to the deadline fires it. A deadline
+that has passed is due at once, as a delay of zero or less. Other clocks
+convert the deadline to a delay.
 
 On `Real` these helpers use system timers and contexts directly.
 `Sleep` waits on a stoppable timer so cancellation can wake it.

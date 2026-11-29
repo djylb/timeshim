@@ -331,6 +331,25 @@ func (t *fakeTimer) schedule(d time.Duration, old *fakeTimer) bool {
 	return pending
 }
 
+// scheduleAt arms t for at, replacing old, in one queue operation, and
+// returns the clock's time. An at that is not after that time is due at
+// once when due is set; otherwise old is only removed and t is not armed.
+func (t *fakeTimer) scheduleAt(at time.Time, old *fakeTimer, due bool) (bool, bool, time.Time) {
+	t.c.mu.Lock()
+	defer t.c.mu.Unlock()
+	now := t.c.now
+	pending := old != nil && old.remove()
+	if !at.After(now) {
+		if !due {
+			return pending, false, now
+		}
+		at = now
+	}
+	t.at = at
+	t.c.arm(t)
+	return pending, true, now
+}
+
 // remove takes t off the clock's list; the clock's lock is held.
 func (t *fakeTimer) remove() bool {
 	i := slices.Index(t.c.timers, t)

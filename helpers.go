@@ -188,7 +188,11 @@ func (s *chanState) arm(d, period time.Duration) {
 		s.timer, s.gen = t, gen
 		return
 	}
-	at := later(s.clock.Now(), d)
+	s.armWrapped(later(s.clock.Now(), d), d)
+}
+
+// armWrapped arms a wrapped clock's callback d from now for target at.
+func (s *chanState) armWrapped(at time.Time, d time.Duration) {
 	if s.timer == nil {
 		gen := s.gen
 		s.timer = s.clock.AfterFunc(d, func() { s.fire(gen) })
@@ -196,6 +200,84 @@ func (s *chanState) arm(d, period time.Duration) {
 		s.timer.Reset(d)
 	}
 	s.at = at
+}
+
+// rearmAt is rearm for an absolute target: an at that has passed delivers
+// the clock's time at once. On a direct Fake the target is compared with the
+// clock's time and armed in one step, so a concurrent advance cannot move it.
+func (s *chanState) rearmAt(at time.Time) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	pending := s.pending
+	armed, now := s.armAt(at)
+	if !armed {
+		if s.timer != nil {
+			s.timer.Stop()
+		}
+		s.gen++
+		s.timer = nil
+	}
+	s.pending, s.period, s.delivered = armed, 0, false
+	select {
+	case <-s.c: // fired but not received: pending, as for time.Timer
+		pending = true
+	default:
+	}
+	if !armed {
+		s.sendLocked(now)
+	}
+	return pending
+}
+
+// armAt arms a one-shot registration for at while s.mu is held and reports
+// whether at was still ahead, with the clock's time it was compared with.
+func (s *chanState) armAt(at time.Time) (bool, time.Time) {
+	if c, ok := s.clock.(*Fake); ok {
+		gen := s.gen + 1
+		t := &fakeTimer{c: c, deferred: true, fire: func(at time.Time) { s.send(gen, at) }}
+		old, _ := s.timer.(*fakeTimer)
+		_, armed, now := t.scheduleAt(at, old, false)
+		if armed {
+			s.timer, s.gen = t, gen
+		} else {
+			s.timer = nil
+		}
+		return armed, now
+	}
+	now := s.clock.Now()
+	d := at.Sub(now)
+	if d <= 0 {
+		return false, now
+	}
+	s.armWrapped(at, d)
+	return true, now
+}
+
+// AfterFuncAt arranges for f to be called once c reaches at, as
+// c.AfterFunc(at.Sub(c.Now()), f) but without the second reading of the
+// clock on a Fake: the target is at itself, so an Advance that runs between
+// the caller's reading of Now and this call cannot delay it, and advancing
+// exactly to at calls f. An at that has passed is due at once, as
+// AfterFunc with a delay of zero or less. Other clocks convert at to a delay.
+func AfterFuncAt(c Clock, at time.Time, f func()) Timer {
+	if fake, ok := c.(*Fake); ok {
+		t := &fakeTimer{c: fake, fire: func(time.Time) { f() }}
+		t.scheduleAt(at, nil, true)
+		return t
+	}
+	return c.AfterFunc(at.Sub(c.Now()), f)
+}
+
+// ResetAt makes t, returned by c.AfterFunc or AfterFuncAt, call its
+// function once c reaches at, and reports whether the call was still
+// pending. When c is the Fake that made t, at is the target itself, as for
+// AfterFuncAt; otherwise t is reset by the delay from c.Now().
+func ResetAt(c Clock, t Timer, at time.Time) bool {
+	if ft, ok := t.(*fakeTimer); ok && ft.c == c {
+		pending, _, _ := ft.scheduleAt(at, ft, true)
+		return pending
+	}
+	return t.Reset(at.Sub(c.Now()))
 }
 
 // NewTimer returns a timer that sends on its channel once d has passed on
@@ -209,6 +291,33 @@ func NewTimer(c Clock, d time.Duration) *ChanTimer {
 	}
 	s := newChanState(c, d, 0)
 	return &ChanTimer{C: s.c, fake: s}
+}
+
+// NewTimerAt returns a timer that sends on its channel once c reaches at,
+// as NewTimer(c, at.Sub(c.Now())) but with at as the target itself: on a
+// Fake, an Advance between the caller's reading of Now and this call cannot
+// delay it. An at that has passed fires at once, as NewTimer with a delay
+// of zero or less; on clocks other than Real the value is ready on C before
+// NewTimerAt returns.
+func NewTimerAt(c Clock, at time.Time) *ChanTimer {
+	if _, ok := c.(realClock); ok {
+		t := time.NewTimer(time.Until(at))
+		return &ChanTimer{C: t.C, real: t}
+	}
+	s := &chanState{c: make(chan time.Time, 1), clock: c}
+	s.rearmAt(at)
+	return &ChanTimer{C: s.c, fake: s}
+}
+
+// ResetAt makes the timer fire once its clock reaches at and reports
+// whether it was pending, as Reset with at as the target itself. An at that
+// has passed fires at once; on clocks other than Real the value is ready on C
+// before ResetAt returns.
+func (t *ChanTimer) ResetAt(at time.Time) bool {
+	if t.real != nil {
+		return t.real.Reset(time.Until(at))
+	}
+	return t.fake.rearmAt(at)
 }
 
 // Stop prevents the timer from firing and reports whether it was pending,
