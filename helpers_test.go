@@ -1054,3 +1054,30 @@ func TestTickerTimeLimits(t *testing.T) {
 		t.Fatal("final tick")
 	}
 }
+
+// A parent's deadline is on the parent's clock: a Fake child neither
+// adopts nor compares it, yet still ends when the parent does.
+func TestWithDeadlineIgnoresParentClockDeadline(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		c := NewFake(time.Now().Add(365 * 24 * time.Hour))
+		parent, cancelParent := context.WithTimeout(t.Context(), time.Hour)
+		defer cancelParent()
+		ctx, cancel := WithTimeout(parent, c, time.Minute)
+		defer cancel()
+		if ctx.Err() != nil {
+			t.Fatal("ended at once on an earlier parent deadline of another clock")
+		}
+		if d, ok := ctx.Deadline(); !ok || !d.Equal(c.Now().Add(time.Minute)) {
+			t.Fatal("Deadline", d, ok)
+		}
+		c.Advance(59 * time.Second)
+		if ctx.Err() != nil {
+			t.Fatal("ended early")
+		}
+		cancelParent()
+		<-ctx.Done()
+		if !errors.Is(ctx.Err(), context.Canceled) {
+			t.Fatal(ctx.Err())
+		}
+	})
+}

@@ -395,8 +395,9 @@ func (t *Ticker) Reset(d time.Duration) {
 // on the system clock. On a Fake the context ends within the Advance that
 // reaches deadline. A ctx that has ended, or a deadline that has passed,
 // gives a context that has ended already, with ctx's error first. The supplied
-// clock drives the requested deadline even when ctx uses another clock.
-// The context also ends when ctx does, or when the returned cancel
+// clock drives the requested deadline even when ctx uses another clock:
+// ctx's deadline belongs to ctx's clock, so it is never compared with c and
+// Deadline reports the requested deadline. The context also ends when ctx does, or when the returned cancel
 // is called. A parent with a private Done channel may require a waiting
 // goroutine unless it implements AfterFunc.
 func WithDeadline(ctx context.Context, c Clock, deadline time.Time) (context.Context, context.CancelFunc) {
@@ -414,9 +415,6 @@ func WithDeadlineCause(ctx context.Context, c Clock, deadline time.Time, cause e
 	}
 	inner, cancelCause := context.WithCancelCause(context.WithoutCancel(ctx))
 	dc := &deadlineCtx{clockContext: clockContext{inner}, deadline: deadline, done: make(chan struct{}), cancelCause: cancelCause}
-	if d, ok := ctx.Deadline(); ok && d.Before(deadline) {
-		dc.deadline = d
-	}
 	// Publish through a standard cancelable context. Its descendants, including
 	// those behind WithValue and WithCancel, then see the same Err and Cause
 	// synchronously when the clock fires.
