@@ -107,6 +107,11 @@ func (s *chanState) fire(gen uint64) {
 	}
 	now := s.clock.Now()
 	if now.Before(s.at) {
+		// An absolute target may need several maximum-duration segments,
+		// or the clock may have been corrected backward since it was armed.
+		// Keep a registration until the target is actually reached. A stale
+		// callback after Reset may renew the same target harmlessly.
+		s.timer.Reset(s.at.Sub(now))
 		return
 	}
 	s.sendLocked(s.at)
