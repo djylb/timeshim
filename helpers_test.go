@@ -8,6 +8,7 @@ import (
 	"math/rand/v2"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -1080,4 +1081,46 @@ func TestWithDeadlineIgnoresParentClockDeadline(t *testing.T) {
 			t.Fatal(ctx.Err())
 		}
 	})
+}
+
+type slowStopClock struct {
+	*Fake
+	entered, resume chan struct{}
+	first           *atomic.Bool
+}
+
+func (c slowStopClock) AfterFunc(d time.Duration, f func()) Timer {
+	return slowStopTimer{c.Fake.AfterFunc(d, f), c}
+}
+
+type slowStopTimer struct {
+	Timer
+	c slowStopClock
+}
+
+func (t slowStopTimer) Stop() bool {
+	if t.c.first.CompareAndSwap(false, true) {
+		close(t.c.entered)
+		<-t.c.resume
+	}
+	return t.Timer.Stop()
+}
+
+// A cancel that loses to another one must not return with the timer pending.
+func TestConcurrentCancelStopsTimer(t *testing.T) {
+	var f Fake
+	c := slowStopClock{&f, make(chan struct{}), make(chan struct{}), new(atomic.Bool)}
+	_, cancel := WithTimeout(t.Context(), c, time.Second)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		cancel()
+	}()
+	<-c.entered
+	cancel()
+	if n := f.Pending(); n != 0 {
+		t.Errorf("%d timers pending after cancel", n)
+	}
+	close(c.resume)
+	<-done
 }

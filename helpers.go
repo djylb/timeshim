@@ -599,10 +599,16 @@ func (dc *deadlineCtx) takeChildren() []func() {
 }
 
 // end publishes the first result before calling external cleanup functions.
+// Every call stops the timer before it returns, as in package context: a call
+// that loses to another one does not wait for it and stops the timer itself.
 func (dc *deadlineCtx) end(err, cause error) {
 	dc.mu.Lock()
 	if dc.err != nil {
+		timer := dc.alarm
 		dc.mu.Unlock()
+		if timer != nil && timer.stop != nil {
+			timer.stop()
+		}
 		return
 	}
 	if cause == nil {
@@ -613,7 +619,7 @@ func (dc *deadlineCtx) end(err, cause error) {
 	close(dc.done)
 	dc.propagate()
 	timer, stop, children := dc.alarm, dc.parentWatch.stop, dc.takeChildren()
-	dc.alarm, dc.parentWatch.stop, dc.propagate = nil, nil, nil
+	dc.parentWatch.stop, dc.propagate = nil, nil
 	dc.mu.Unlock()
 	for _, check := range children {
 		check()
@@ -621,6 +627,9 @@ func (dc *deadlineCtx) end(err, cause error) {
 	if timer != nil && timer.stop != nil {
 		timer.stop()
 	}
+	dc.mu.Lock()
+	dc.alarm = nil
+	dc.mu.Unlock()
 	if stop != nil {
 		stop()
 	}
