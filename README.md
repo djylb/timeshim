@@ -2,7 +2,7 @@
 
 Injectable clocks for timers, deadlines, and wall time. Production can use
 the system clock, and tests can advance a fake clock explicitly. Requires
-Go 1.26 and uses only the standard library.
+Go 1.26 and depends only on the standard library and `golang.org/x/sys`.
 
 | Package | Contents |
 | --- | --- |
@@ -57,6 +57,13 @@ cannot delay it, and advancing exactly to the deadline fires it. A deadline
 that has passed is due at once, as a delay of zero or less. Other clocks
 convert the deadline to a delay.
 
+The monotonic readings of the `time` package, and its timers, stand still
+on several systems while the machine sleeps. `Real.Elapsed()` returns the
+time since a fixed moment including sleep, unaffected by changes of the wall
+clock, on Linux, Android, macOS, iOS, OpenBSD and Windows. It reports `false`
+elsewhere and in a `testing/synctest` bubble. A clock of your own can offer
+the same reading by implementing `ElapsedClock`.
+
 On `Real` these helpers use system timers and contexts directly.
 `Sleep` waits on a stoppable timer so cancellation can wake it.
 On other clocks, stop tickers when finished to release their registrations.
@@ -91,16 +98,24 @@ func correctedNow(knownPast, observed time.Time) time.Time {
 
 - Validate the source before calling `Observe` or `Raise`. The clock
   computes the median of up to five recent observations and carries the
-  observations and lower bounds forward using elapsed time on the base
-  clock. `New` accepts an initial lower bound used until an offset is
+  observations and lower bounds forward by the time that passed, sleep
+  included. `New` accepts an initial lower bound used until an offset is
   available, while a bound recorded by `Raise` continues to apply.
 - An observation is an estimate that later ones can correct in either
   direction. A bound from `Raise` never falls, so pass only times that a
   trusted issuer vouches for, such as the issue time of a verified
   signature.
-- `Now` returns wall time and may step after a correction. Use `Local`
-  or the base clock to measure elapsed time. `AfterFunc` delegates to
-  the base clock, so a correction leaves an armed timer's delay intact.
+- With an `ElapsedClock` as the base, such as `Real` on the systems above,
+  moving the wall clock does not affect a live observation or a bound. On
+  other systems a wall clock that ran ahead of the monotonic one counts as
+  sleep, so setting it forward moves the estimate as well, until it is set
+  back or new observations outweigh the old ones. Bounds do not follow it
+  and fall behind by the time slept.
+- `Now` returns wall time and may step after a correction. Use `Elapsed`,
+  or `Local` if sleep does not matter, to measure elapsed time.
+  `AfterFunc` delegates to the base clock, so a correction leaves an armed
+  timer's delay intact. Where timers stand still during sleep, check
+  wall-clock deadlines again after waking.
 - Store the snapshot from `State` and pass it to `Restore` at startup.
   The snapshot keeps the estimate and the bound from `Raise` apart, and
   only the latter is restored as a bound. The measured offset is reused

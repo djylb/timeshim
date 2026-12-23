@@ -20,7 +20,7 @@ linters:
     - funcorder
     # Deprecated, replaced by gomodguard_v2.
     - gomodguard
-    # No import rules: the module has no dependencies.
+    # No import rules: a test checks the dependencies.
     - depguard
     # The clock code is written out in one function where the lock is
     # held, and the property tests spell out their steps.

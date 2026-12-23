@@ -1,7 +1,24 @@
 // Package wallclock estimates wall time from trusted observations. It uses
-// an injected clock to advance observations and lower bounds, using the base
-// clock's monotonic reading when available. The caller authenticates
+// an injected clock to advance observations and lower bounds by the time that
+// has passed, including time the machine slept. The caller authenticates
 // observations and manages persistence.
+//
+// A base that is a [timeshim.ElapsedClock] and has a reading tells the time
+// that passed, whatever happens to the wall clock. [timeshim.Real] does so on
+// Linux, Android, macOS, iOS, OpenBSD and Windows. Without such a reading, a wall clock
+// that ran ahead of the monotonic one either counted a sleep or was set, and
+// the package has to choose:
+//
+//   - Lower bounds advance by the monotonic clock alone, so they stay true but
+//     fall behind by the time slept.
+//   - Observations count the difference as sleep, since an estimate that is
+//     late by hours can make a caller refuse the very source that would correct
+//     it. The cost is that setting the wall clock forward moves the estimate as
+//     far ahead, until it is set back or newer observations outweigh it.
+//   - The exception is a wall clock that was behind and now reads a time
+//     between the two answers. It was probably corrected, so it is taken as it
+//     is. If it was a sleep after all, the estimate is late by the error the
+//     wall clock had.
 package wallclock
 
 import (
@@ -18,13 +35,17 @@ const (
 	sampleWindow = 5
 	// Whole-second observations do not warrant a small correction.
 	deadband = 2 * time.Second
+	// A wall clock this close to an estimate agrees with it: two sources of
+	// correct time can differ by minutes.
+	agreement = 5 * time.Minute
 )
 
 // Clock is a [timeshim.Clock] that estimates wall time. Its zero value uses
 // [timeshim.Real] with no lower bound or observations. It is safe for concurrent
 // use and must not be copied after first use. An injected clock must support
 // concurrent use. Clock reads the base time under its lock, so the base's Now
-// must run independently of Clock. Clock starts no goroutines and owns no timers.
+// and Elapsed must run independently of Clock. Clock starts no goroutines and
+// owns no timers.
 type Clock struct {
 	base timeshim.Clock
 	mu   sync.Mutex
@@ -38,23 +59,56 @@ type Clock struct {
 	floor          sample
 }
 
+// reading is one look at the base clock.
+type reading struct {
+	local   time.Time // may carry a monotonic reading
+	wall    time.Time // without one
+	elapsed time.Duration
+	counted bool // elapsed is valid and includes sleep
+}
+
 type sample struct {
-	local     time.Time
+	taken     reading
 	reference time.Time
 }
 
-func (s sample) project(now time.Time) time.Time {
-	return s.reference.Add(now.Sub(s.local))
+// bound returns the reference advanced by the time that has certainly passed.
+func (s sample) bound(now reading) time.Time {
+	if s.taken.counted && now.counted {
+		return s.reference.Add(now.elapsed - s.taken.elapsed)
+	}
+	return s.reference.Add(now.local.Sub(s.taken.local))
+}
+
+// estimate returns the reference advanced by the time that has probably
+// passed. See the package comment for the choice made without a clock that
+// counts sleep.
+func (s sample) estimate(now reading) time.Time {
+	awake := s.bound(now)
+	if s.taken.counted && now.counted {
+		return awake
+	}
+	slept := s.reference.Add(now.wall.Sub(s.taken.wall))
+	switch {
+	case !slept.After(awake):
+		return awake
+	case now.wall.Before(awake.Add(-agreement)) || !now.wall.Before(slept):
+		return slept
+	case now.wall.Before(awake):
+		return awake
+	default:
+		return now.wall
+	}
 }
 
 // New returns a clock over base. A nil base uses [timeshim.Real]. The initial
-// lower bound is given in Unix seconds and advances with base. It applies
+// lower bound is given in Unix seconds and advances with time. It applies
 // until an observation or a restored offset provides a measurement. A
 // nonpositive or unrepresentable bound is ignored.
 func New(base timeshim.Clock, initialFloorUnix int64) *Clock {
 	c := &Clock{base: base}
 	if floor := unixTime(initialFloorUnix); !floor.IsZero() {
-		c.initialFloor = sample{local: c.Local(), reference: floor}
+		c.initialFloor = sample{taken: c.read(), reference: floor}
 	}
 	return c
 }
@@ -78,13 +132,13 @@ func (c *Clock) Observe(unix int64) {
 func (c *Clock) observe(at time.Time) func() {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	now := c.Local()
+	now := c.read()
 	before, measured := c.estimateLocked(now)
 	if len(c.observations) == sampleWindow {
 		copy(c.observations, c.observations[1:])
 		c.observations = c.observations[:sampleWindow-1]
 	}
-	c.observations = append(c.observations, sample{local: now, reference: at})
+	c.observations = append(c.observations, sample{taken: now, reference: at})
 	after, _ := c.estimateLocked(now)
 	if !measured || !after.Equal(before) {
 		c.signalLocked()
@@ -105,7 +159,7 @@ func (c *Clock) OnUpdate(f func()) {
 }
 
 // Raise lifts the trusted lower bound to a time known to have passed, in Unix
-// seconds. The bound advances with the base clock and remains in effect after
+// seconds. The bound advances with time and remains in effect after
 // measurements. It cannot be lowered, so pass only times that a trusted issuer
 // vouches for, not a source's current time. A nonpositive, unrepresentable, or
 // earlier time is ignored.
@@ -123,18 +177,18 @@ func (c *Clock) Raise(unix int64) {
 func (c *Clock) raise(at time.Time) func() {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if !c.raiseLocked(c.Local(), at) {
+	if !c.raiseLocked(c.read(), at) {
 		return nil
 	}
 	c.signalLocked()
 	return c.onUpdate
 }
 
-func (c *Clock) raiseLocked(now, at time.Time) bool {
-	if !c.floor.reference.IsZero() && !at.After(c.floor.project(now)) {
+func (c *Clock) raiseLocked(now reading, at time.Time) bool {
+	if !c.floor.reference.IsZero() && !at.After(c.floor.bound(now)) {
 		return false
 	}
-	c.floor = sample{local: now, reference: at}
+	c.floor = sample{taken: now, reference: at}
 	return true
 }
 
@@ -151,23 +205,23 @@ func (c *Clock) Measured() bool {
 func (c *Clock) Skew() (time.Duration, bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	now := c.Local()
+	now := c.read()
 	estimate, measured := c.estimateLocked(now)
-	return estimate.Sub(now.Round(0)), measured
+	return estimate.Sub(now.wall), measured
 }
 
-// estimateLocked returns a wall-only time before applying either bound. Use
-// base elapsed time to carry observations forward. Comparing the projected
-// times directly preserves the median even when the skew exceeds a Duration.
-func (c *Clock) estimateLocked(now time.Time) (time.Time, bool) {
-	local := now.Round(0)
+// estimateLocked returns a wall-only time before applying either bound.
+// Comparing the projected times directly preserves the median even when the
+// skew exceeds a Duration.
+func (c *Clock) estimateLocked(now reading) (time.Time, bool) {
+	local := now.wall
 	if len(c.observations) == 0 {
 		return local.Add(c.restoredOffset), c.restored
 	}
 	var scratch [sampleWindow]time.Time
 	estimates := scratch[:len(c.observations)]
 	for i, obs := range c.observations {
-		estimates[i] = obs.project(now)
+		estimates[i] = obs.estimate(now)
 	}
 	slices.SortFunc(estimates, time.Time.Compare)
 	estimate := estimates[len(estimates)/2]
@@ -179,24 +233,24 @@ func (c *Clock) estimateLocked(now time.Time) (time.Time, bool) {
 
 // Now returns the estimated wall time, subject to the lower bounds, in the
 // base clock's location. It omits the monotonic reading and can move backward
-// as observations correct the estimate. Use Local or the base clock to measure
-// elapsed time.
+// as observations correct the estimate. Use Elapsed, or Local if sleep does not
+// matter, to measure elapsed time.
 func (c *Clock) Now() time.Time {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	now := c.Local()
+	now := c.read()
 	estimate, measured := c.estimateLocked(now)
-	return c.applyFloorLocked(now, estimate, measured).In(now.Location())
+	return c.applyFloorLocked(now, estimate, measured).In(now.local.Location())
 }
 
-func (c *Clock) applyFloorLocked(now, estimate time.Time, measured bool) time.Time {
+func (c *Clock) applyFloorLocked(now reading, estimate time.Time, measured bool) time.Time {
 	if !measured && !c.initialFloor.reference.IsZero() {
-		if floor := c.initialFloor.project(now); floor.After(estimate) {
+		if floor := c.initialFloor.bound(now); floor.After(estimate) {
 			estimate = floor
 		}
 	}
 	if !c.floor.reference.IsZero() {
-		if floor := c.floor.project(now); floor.After(estimate) {
+		if floor := c.floor.bound(now); floor.After(estimate) {
 			estimate = floor
 		}
 	}
@@ -207,7 +261,26 @@ func (c *Clock) applyFloorLocked(now, estimate time.Time, measured bool) time.Ti
 // supplied by the base clock.
 func (c *Clock) Local() time.Time { return timeshim.Or(c.base).Now() }
 
+// Elapsed returns the base clock's time including sleep, and false if the base
+// is not a [timeshim.ElapsedClock] or has no such reading. Corrections do not
+// affect it.
+func (c *Clock) Elapsed() (time.Duration, bool) {
+	if base, ok := timeshim.Or(c.base).(timeshim.ElapsedClock); ok {
+		return base.Elapsed()
+	}
+	return 0, false
+}
+
+func (c *Clock) read() reading {
+	r := reading{local: c.Local()}
+	r.wall = r.local.Round(0)
+	r.elapsed, r.counted = c.Elapsed()
+	return r
+}
+
 // AfterFunc delegates to the base clock. Corrections do not affect its delay.
+// On systems whose timers stand still while the machine sleeps, a deadline in
+// wall time needs a check after waking.
 // The caller owns the returned timer and can stop it to cancel a pending call.
 func (c *Clock) AfterFunc(d time.Duration, f func()) timeshim.Timer {
 	return timeshim.Or(c.base).AfterFunc(d, f)
@@ -228,15 +301,15 @@ type State struct {
 func (c *Clock) State() State {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	now := c.Local()
+	now := c.read()
 	estimate, measured := c.estimateLocked(now)
 	s := State{
-		Offset:   estimate.Sub(now.Round(0)),
+		Offset:   estimate.Sub(now.wall),
 		Measured: measured,
 		Time:     estimate.Unix(),
 	}
 	if !c.floor.reference.IsZero() {
-		s.Floor = c.floor.project(now).Unix()
+		s.Floor = c.floor.bound(now).Unix()
 	}
 	return s
 }
@@ -252,7 +325,7 @@ func (c *Clock) State() State {
 func (c *Clock) Restore(s State) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	now := c.Local()
+	now := c.read()
 	changed := false
 	if floor := unixTime(s.Floor); !floor.IsZero() {
 		changed = c.raiseLocked(now, floor)
@@ -266,12 +339,12 @@ func (c *Clock) Restore(s State) {
 	}
 }
 
-func (c *Clock) reusableLocked(s State, now time.Time) bool {
-	at, local := unixTime(s.Time), now.Round(0)
+func (c *Clock) reusableLocked(s State, now reading) bool {
+	at, local := unixTime(s.Time), now.wall
 	if !s.Measured || at.IsZero() || s.Offset == math.MinInt64 || s.Offset == math.MaxInt64 {
 		return false
 	}
-	if !c.initialFloor.reference.IsZero() && local.Before(c.initialFloor.project(now)) {
+	if !c.initialFloor.reference.IsZero() && local.Before(c.initialFloor.bound(now)) {
 		return false
 	}
 	return !local.Add(s.Offset).Before(at)

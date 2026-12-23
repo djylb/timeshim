@@ -1,7 +1,6 @@
 // Package timeshim provides injectable time for deterministic tests: code
 // takes a Clock instead of calling time.Now and time.AfterFunc, production
-// passes Real, and tests pass a Fake that moves only when told to. The
-// package uses only the standard library.
+// passes Real, and tests pass a Fake that moves only when told to.
 package timeshim
 
 import (
