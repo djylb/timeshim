@@ -64,6 +64,29 @@ clock, on Linux, Android, macOS, iOS, OpenBSD and Windows. It reports `false`
 elsewhere and in a `testing/synctest` bubble. A clock of your own can offer
 the same reading by implementing `ElapsedClock`.
 
+### Deadlines in wall time
+
+A timer counts a delay, on several systems without the time the machine
+sleeps, and does not notice when the wall clock is set. For a deadline that
+is a wall time, such as the end of a certificate, use an `AlarmClock`:
+
+```go
+clk := timeshim.NewAlarms(timeshim.Real, nil) // create one and share it
+t := timeshim.AfterFuncAt(timeshim.Wall(clk), expires, closeSession)
+```
+
+`Wall(c)` is a view of the clock on which `AfterFuncAt`, `ResetAt`,
+`NewTimerAt`, `WithDeadline` and the other helpers wait until the wall time
+is reached. Timers on `clk` itself stay ordinary timers. All alarms share
+one timer, which looks again at least once a minute while an alarm is
+pending. `Wake(clk)` looks at once; call it when the system reports that it
+woke up. A `wallclock.Clock` is an `AlarmClock` too and judges alarms by its
+corrected time. `Wall` returns other clocks unchanged, so a `Fake` works as
+before.
+
+A `Timeline` tells time for ages, idle times and leases: it counts sleep and
+is not moved by changes of the wall clock.
+
 On `Real` these helpers use system timers and contexts directly.
 `Sleep` waits on a stoppable timer so cancellation can wake it.
 On other clocks, stop tickers when finished to release their registrations.

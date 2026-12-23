@@ -10,6 +10,7 @@ import (
 
 // Since returns the time elapsed on c since t, as time.Since.
 func Since(c Clock, t time.Time) time.Duration {
+	c = direct(c)
 	if _, ok := c.(realClock); ok {
 		return time.Since(t)
 	}
@@ -18,6 +19,7 @@ func Since(c Clock, t time.Time) time.Duration {
 
 // Until returns the duration on c until t, as time.Until.
 func Until(c Clock, t time.Time) time.Duration {
+	c = direct(c)
 	if _, ok := c.(realClock); ok {
 		return time.Until(t)
 	}
@@ -200,7 +202,9 @@ func (s *chanState) arm(d, period time.Duration) {
 func (s *chanState) armWrapped(at time.Time, d time.Duration) {
 	if s.timer == nil {
 		gen := s.gen
-		s.timer = s.clock.AfterFunc(d, func() { s.fire(gen) })
+		s.timer = afterAt(s.clock, at, d, func() { s.fire(gen) })
+	} else if t, ok := s.timer.(*alarm); ok {
+		t.resetAt(at)
 	} else {
 		s.timer.Reset(d)
 	}
@@ -265,19 +269,25 @@ func (s *chanState) armAt(at time.Time) (bool, time.Time) {
 // exactly to at calls f. An at that has passed is due at once, as
 // AfterFunc with a delay of zero or less. Other clocks convert at to a delay.
 func AfterFuncAt(c Clock, at time.Time, f func()) Timer {
+	c = direct(c)
 	if fake, ok := c.(*Fake); ok {
 		t := &fakeTimer{c: fake, fire: func(time.Time) { f() }}
 		t.scheduleAt(at, nil, true)
 		return t
 	}
-	return c.AfterFunc(at.Sub(c.Now()), f)
+	return afterAt(c, at, at.Sub(c.Now()), f)
 }
 
 // ResetAt makes t, returned by c.AfterFunc or AfterFuncAt, call its
 // function once c reaches at, and reports whether the call was still
 // pending. When c is the Fake that made t, at is the target itself, as for
-// AfterFuncAt; otherwise t is reset by the delay from c.Now().
+// AfterFuncAt; an alarm of an AlarmClock is set for the wall time at;
+// otherwise t is reset by the delay from c.Now().
 func ResetAt(c Clock, t Timer, at time.Time) bool {
+	if a, ok := t.(*alarm); ok {
+		return a.resetAt(at)
+	}
+	c = direct(c)
 	if ft, ok := t.(*fakeTimer); ok && ft.c == c {
 		pending, _, _ := ft.scheduleAt(at, ft, true)
 		return pending
@@ -290,6 +300,7 @@ func ResetAt(c Clock, t Timer, at time.Time) bool {
 // clocks a d of zero or less has the value ready on C at once, as does
 // Reset with such a d. A positive d with an unrepresentable target panics.
 func NewTimer(c Clock, d time.Duration) *ChanTimer {
+	c = direct(c)
 	if _, ok := c.(realClock); ok {
 		t := time.NewTimer(d)
 		return &ChanTimer{C: t.C, real: t}
@@ -305,6 +316,7 @@ func NewTimer(c Clock, d time.Duration) *ChanTimer {
 // of zero or less; on clocks other than Real the value is ready on C before
 // NewTimerAt returns.
 func NewTimerAt(c Clock, at time.Time) *ChanTimer {
+	c = direct(c)
 	if _, ok := c.(realClock); ok {
 		t := time.NewTimer(time.Until(at))
 		return &ChanTimer{C: t.C, real: t}
@@ -362,6 +374,7 @@ func NewTicker(c Clock, d time.Duration) *Ticker {
 	if d <= 0 {
 		panic("timeshim: non-positive interval for NewTicker")
 	}
+	c = direct(c)
 	if _, ok := c.(realClock); ok {
 		t := time.NewTicker(d)
 		return &Ticker{C: t.C, real: t}
@@ -406,6 +419,7 @@ func (t *Ticker) Reset(d time.Duration) {
 // is called. A parent with a private Done channel may require a waiting
 // goroutine unless it implements AfterFunc.
 func WithDeadline(ctx context.Context, c Clock, deadline time.Time) (context.Context, context.CancelFunc) {
+	c = direct(c)
 	if _, ok := c.(realClock); ok {
 		return context.WithDeadline(ctx, deadline)
 	}
@@ -415,6 +429,7 @@ func WithDeadline(ctx context.Context, c Clock, deadline time.Time) (context.Con
 // WithDeadlineCause is like context.WithDeadlineCause on c: when the deadline
 // passes, Err reports context.DeadlineExceeded and context.Cause reports cause.
 func WithDeadlineCause(ctx context.Context, c Clock, deadline time.Time, cause error) (context.Context, context.CancelFunc) {
+	c = direct(c)
 	if _, ok := c.(realClock); ok {
 		return context.WithDeadlineCause(ctx, deadline, cause)
 	}
@@ -449,6 +464,7 @@ func (c clockContext) AfterFunc(f func()) func() bool { return context.AfterFunc
 // WithTimeoutCause is like WithDeadlineCause with a deadline d from now.
 // On clocks other than Real it panics if that time cannot be represented.
 func WithTimeoutCause(ctx context.Context, c Clock, d time.Duration, cause error) (context.Context, context.CancelFunc) {
+	c = direct(c)
 	if _, ok := c.(realClock); ok {
 		return context.WithTimeoutCause(ctx, d, cause)
 	}
@@ -458,6 +474,7 @@ func WithTimeoutCause(ctx context.Context, c Clock, d time.Duration, cause error
 // WithTimeout is like WithDeadline with a deadline d from now.
 // On clocks other than Real it panics if that time cannot be represented.
 func WithTimeout(ctx context.Context, c Clock, d time.Duration) (context.Context, context.CancelFunc) {
+	c = direct(c)
 	if _, ok := c.(realClock); ok {
 		return context.WithTimeout(ctx, d)
 	}
@@ -537,7 +554,7 @@ func (dc *deadlineCtx) arm(ctx context.Context, c Clock, at time.Time, expire, c
 	if fake, ok := c.(*Fake); ok {
 		timer = fake.deadlineTimer(at, expire)
 	} else if left := at.Sub(c.Now()); left > 0 {
-		timer = c.AfterFunc(left, func() { dc.arm(ctx, c, at, expire, cancel) })
+		timer = afterAt(c, at, left, func() { dc.arm(ctx, c, at, expire, cancel) })
 	}
 	if timer != nil {
 		dc.install(slot, func() { timer.Stop() })

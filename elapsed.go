@@ -28,3 +28,10 @@ func (realClock) Elapsed() (time.Duration, bool) {
 	}
 	return 0, false
 }
+
+func elapsedOf(c Clock) (time.Duration, bool) {
+	if e, ok := c.(ElapsedClock); ok {
+		return e.Elapsed()
+	}
+	return 0, false
+}

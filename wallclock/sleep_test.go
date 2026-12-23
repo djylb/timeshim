@@ -21,8 +21,8 @@ type machine struct {
 func (m *machine) Elapsed() (time.Duration, bool) { return m.elapsed, !m.broken }
 
 func (m *machine) run(d time.Duration) {
+	m.elapsed += d // first, as timers fire within Advance
 	m.Advance(d)
-	m.elapsed += d
 }
 
 func checkNow(t *testing.T, c *Clock, want time.Time) {

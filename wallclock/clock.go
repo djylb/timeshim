@@ -45,7 +45,7 @@ const (
 // use and must not be copied after first use. An injected clock must support
 // concurrent use. Clock reads the base time under its lock, so the base's Now
 // and Elapsed must run independently of Clock. Clock starts no goroutines and
-// owns no timers.
+// owns a timer only while alarms of AtFunc are pending.
 type Clock struct {
 	base timeshim.Clock
 	mu   sync.Mutex
@@ -55,6 +55,7 @@ type Clock struct {
 	restored       bool
 	onUpdate       func()
 	changes        chan struct{}
+	alarms         *timeshim.Alarms // nil until the first AtFunc
 	initialFloor   sample
 	floor          sample
 }
@@ -124,7 +125,9 @@ func (c *Clock) Observe(unix int64) {
 		return
 	}
 
-	if f := c.observe(at); f != nil {
+	f := c.observe(at)
+	c.wakeAlarms()
+	if f != nil {
 		f()
 	}
 }
@@ -169,7 +172,9 @@ func (c *Clock) Raise(unix int64) {
 		return
 	}
 
-	if f := c.raise(at); f != nil {
+	f := c.raise(at)
+	c.wakeAlarms()
+	if f != nil {
 		f()
 	}
 }
@@ -279,11 +284,42 @@ func (c *Clock) read() reading {
 }
 
 // AfterFunc delegates to the base clock. Corrections do not affect its delay.
-// On systems whose timers stand still while the machine sleeps, a deadline in
-// wall time needs a check after waking.
+// Use AtFunc or [timeshim.Wall] for a deadline in wall time.
 // The caller owns the returned timer and can stop it to cancel a pending call.
 func (c *Clock) AfterFunc(d time.Duration, f func()) timeshim.Timer {
 	return timeshim.Or(c.base).AfterFunc(d, f)
+}
+
+// AtFunc calls f in its own goroutine once Now is at or later, as an alarm of
+// [timeshim.Alarms]. A correction takes effect at once.
+func (c *Clock) AtFunc(at time.Time, f func()) timeshim.Timer {
+	c.mu.Lock()
+	if c.alarms == nil {
+		c.alarms = timeshim.NewAlarms(c.base, c.Now)
+	}
+	alarms := c.alarms
+	c.mu.Unlock()
+	return alarms.AtFunc(at, f)
+}
+
+// Wake looks for due alarms now, on the base clock too. Call it when the
+// machine wakes up.
+func (c *Clock) Wake() {
+	if !c.wakeAlarms() {
+		timeshim.Wake(timeshim.Or(c.base))
+	}
+}
+
+// wakeAlarms reports whether the clock has alarms, whose Wake reaches the base.
+// It must not run under the lock, because alarms read Now.
+func (c *Clock) wakeAlarms() bool {
+	c.mu.Lock()
+	alarms := c.alarms
+	c.mu.Unlock()
+	if alarms != nil {
+		alarms.Wake()
+	}
+	return alarms != nil
 }
 
 // State is a snapshot for persistence by the caller. Its zero value carries no
@@ -323,6 +359,11 @@ func (c *Clock) State() State {
 // limit may have saturated, so it is not restored. Use a trusted snapshot.
 // Nonpositive or unrepresentable times are ignored.
 func (c *Clock) Restore(s State) {
+	c.restore(s)
+	c.wakeAlarms()
+}
+
+func (c *Clock) restore(s State) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	now := c.read()
@@ -357,6 +398,7 @@ func (c *Clock) reusableLocked(s State, now reading) bool {
 // Changes again. A subscriber can stop waiting without unregistering. Base
 // time may advance or step without a notification. Recompute any absolute
 // deadlines on a correction, since existing timers keep their original delays.
+// Alarms of AtFunc follow corrections by themselves.
 func (c *Clock) Changes() <-chan struct{} {
 	c.mu.Lock()
 	defer c.mu.Unlock()
