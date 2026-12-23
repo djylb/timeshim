@@ -55,7 +55,11 @@ func TestRestore(t *testing.T) {
 	f := timeshim.NewFake(referenceDate)
 	c := wallclock.New(f, 0)
 	c.Observe(referenceDate.Add(time.Hour).Unix())
+	c.Raise(referenceDate.Add(-time.Hour).Unix())
 	state := c.State()
+	if want := (wallclock.State{Offset: time.Hour, Measured: true, Time: referenceDate.Add(time.Hour).Unix(), Floor: referenceDate.Add(-time.Hour).Unix()}); state != want {
+		t.Fatalf("state = %+v, want %+v", state, want)
+	}
 
 	retained := wallclock.New(timeshim.NewFake(referenceDate.Add(time.Minute)), 0)
 	retained.Restore(state)
@@ -67,12 +71,12 @@ func TestRestore(t *testing.T) {
 	resetBase := timeshim.NewFake(time.Unix(0, 0))
 	reset := wallclock.New(resetBase, 0)
 	reset.Restore(state)
-	if reset.Measured() || reset.Now().Unix() != state.Time {
-		t.Fatalf("restored at epoch: now %v, measured %v, want Unix %d and unmeasured", reset.Now(), reset.Measured(), state.Time)
+	if reset.Measured() || reset.Now().Unix() != state.Floor {
+		t.Fatalf("restored at epoch: now %v, measured %v, want Unix %d and unmeasured", reset.Now(), reset.Measured(), state.Floor)
 	}
 	resetBase.Advance(time.Minute)
-	if got := reset.Now(); !got.Equal(want) {
-		t.Fatalf("restored floor now %v, want %v", got, want)
+	if got, floor := reset.Now(), referenceDate.Add(-time.Hour+time.Minute); !got.Equal(floor) {
+		t.Fatalf("restored floor now %v, want %v", got, floor)
 	}
 
 	live := wallclock.New(timeshim.NewFake(referenceDate), 0)
@@ -80,6 +84,50 @@ func TestRestore(t *testing.T) {
 	live.Restore(wallclock.State{Offset: 3 * time.Hour, Measured: true, Time: state.Time})
 	if got := live.State(); got.Offset != 2*time.Hour || !got.Measured {
 		t.Fatalf("after restore got %+v, want the live two-hour offset", got)
+	}
+}
+
+// A measurement is an estimate: neither it nor its snapshot keeps later
+// observations from correcting the clock to an earlier time.
+func TestMeasurementIsNoFloor(t *testing.T) {
+	first := wallclock.New(timeshim.NewFake(referenceDate), 0)
+	first.Observe(referenceDate.AddDate(0, 0, 30).Unix())
+
+	for _, base := range []time.Time{referenceDate.Add(time.Minute), referenceDate.Add(-time.Minute)} {
+		c := wallclock.New(timeshim.NewFake(base), 0)
+		c.Restore(first.State())
+		c.Observe(base.Unix())
+		if got := c.Now(); !got.Equal(base) {
+			t.Fatalf("restarted at %v: now %v after a correct observation", base, got)
+		}
+	}
+}
+
+// A base clock that is unset at every start says nothing about the time that
+// passed in between, even if it reads later than at the snapshot.
+func TestRestoreUnsetBase(t *testing.T) {
+	first := wallclock.New(timeshim.NewFake(time.Unix(10, 0)), referenceDate.Unix())
+	first.Observe(referenceDate.Add(2 * time.Hour).Unix())
+	first.Raise(referenceDate.Add(time.Hour).Unix())
+
+	c := wallclock.New(timeshim.NewFake(time.Unix(20, 0)), referenceDate.Unix())
+	c.Restore(first.State())
+	if got := c.Now(); c.Measured() || !got.Equal(referenceDate.Add(time.Hour)) {
+		t.Fatalf("now %v, measured %v, want the restored floor and unmeasured", got, c.Measured())
+	}
+}
+
+// The bound below does not hide a usable offset: the estimate is saved
+// without it.
+func TestRestoreOffsetBelowFloor(t *testing.T) {
+	first := wallclock.New(timeshim.NewFake(referenceDate), 0)
+	first.Observe(referenceDate.Add(time.Hour).Unix())
+	first.Raise(referenceDate.Add(2 * time.Hour).Unix())
+
+	c := wallclock.New(timeshim.NewFake(referenceDate.Add(time.Minute)), 0)
+	c.Restore(first.State())
+	if off, ok := c.Skew(); !ok || off != time.Hour || !c.Now().Equal(referenceDate.Add(2*time.Hour)) {
+		t.Fatalf("skew (%v, %v), now %v, want one hour above a two-hour floor", off, ok, c.Now())
 	}
 }
 
@@ -123,13 +171,13 @@ func TestCorrections(t *testing.T) {
 	}
 
 	fourth := referenceDate.Add(time.Hour)
-	c.Restore(wallclock.State{Time: fourth.Unix()})
+	c.Restore(wallclock.State{Floor: fourth.Unix()})
 	checkChange(t, third, true)
 	if got := c.Now(); !got.Equal(fourth) {
 		t.Fatalf("now %v, want restored trusted floor %v", got, fourth)
 	}
 	idempotent := c.Changes()
-	c.Restore(wallclock.State{Time: fourth.Unix()})
+	c.Restore(wallclock.State{Floor: fourth.Unix()})
 	checkChange(t, idempotent, false)
 }
 
@@ -147,15 +195,15 @@ func checkChange(t *testing.T, changed <-chan struct{}, want bool) {
 	}
 }
 
-func TestOnSample(t *testing.T) {
+func TestOnUpdate(t *testing.T) {
 	c := wallclock.New(timeshim.NewFake(referenceDate), 0)
 	calls := 0
-	c.OnSample(func() {
+	c.OnUpdate(func() {
 		calls++
 		if state := c.State(); !state.Measured {
 			t.Fatalf("sample callback sees unmeasured state: %+v", state)
 		}
-		c.OnSample(nil)
+		c.OnUpdate(nil)
 	})
 	c.Observe(0)
 	c.Observe(math.MaxInt64)
@@ -167,6 +215,16 @@ func TestOnSample(t *testing.T) {
 	if calls != 1 {
 		t.Fatalf("callback count %d, want 1", calls)
 	}
+
+	var floors []int64
+	c.OnUpdate(func() { floors = append(floors, c.State().Floor) })
+	c.Restore(wallclock.State{Floor: 10})
+	for _, at := range []int64{0, 10, 30, 20} {
+		c.Raise(at)
+	}
+	if len(floors) != 1 || floors[0] != 30 {
+		t.Fatalf("floors at the callbacks %v, want [30]", floors)
+	}
 }
 
 func TestConcurrentObservations(t *testing.T) {
@@ -174,11 +232,11 @@ func TestConcurrentObservations(t *testing.T) {
 	var calls atomic.Int64
 	f := func() { calls.Add(1) }
 	var wg sync.WaitGroup
-	c.OnSample(f)
+	c.OnUpdate(f)
 	const observers = 4
 	for range observers {
 		wg.Go(func() {
-			c.OnSample(f)
+			c.OnUpdate(f)
 			c.Observe(referenceDate.Unix())
 		})
 	}
@@ -206,8 +264,8 @@ func TestExtremeSkew(t *testing.T) {
 	}
 	restored := wallclock.New(timeshim.NewFake(referenceDate), 0)
 	restored.Restore(c.State())
-	if got := restored.Now(); restored.Measured() || !got.Equal(referenceDate.Add(time.Hour)) {
-		t.Fatalf("restored now %v, measured %v, want the restored floor and no offset", got, restored.Measured())
+	if got := restored.Now(); restored.Measured() || !got.Equal(referenceDate) {
+		t.Fatalf("restored now %v, measured %v, want the base time and no offset", got, restored.Measured())
 	}
 }
 
@@ -272,12 +330,12 @@ func TestStateSnapshot(t *testing.T) {
 }
 
 func TestStateJSON(t *testing.T) {
-	const data = `{"offset_ns":1000000000,"measured":true,"time":10000}`
+	const data = `{"offset_ns":1000000000,"measured":true,"time":10000,"floor":9000}`
 	var state wallclock.State
 	if err := json.Unmarshal([]byte(data), &state); err != nil {
 		t.Fatal(err)
 	}
-	if want := (wallclock.State{Offset: time.Second, Measured: true, Time: 10_000}); state != want {
+	if want := (wallclock.State{Offset: time.Second, Measured: true, Time: 10_000, Floor: 9_000}); state != want {
 		t.Fatalf("state = %+v, want %+v", state, want)
 	}
 	encoded, err := json.Marshal(state)

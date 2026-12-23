@@ -26,17 +26,17 @@ func ExampleClock_Observe() {
 }
 
 // State is saved by the caller and restored at the next start, so wall time
-// never falls below what was already known.
+// never falls below a time that is known to have passed.
 func ExampleClock_Restore() {
 	base := timeshim.NewFake(time.Unix(1000, 0))
 	first := wallclock.New(base, 0)
-	first.Observe(1_700_000_000)
+	first.Raise(1_700_000_000)
 	saved := first.State()
 
 	// A new process starts with the same unset system clock.
 	restarted := wallclock.New(timeshim.NewFake(time.Unix(1000, 0)), 0)
 	restarted.Restore(saved)
-	fmt.Println(restarted.Now().Unix() >= saved.Time)
+	fmt.Println(restarted.Now().Unix())
 	// Output:
-	// true
+	// 1700000000
 }

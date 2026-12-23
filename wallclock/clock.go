@@ -32,7 +32,7 @@ type Clock struct {
 	observations   []sample // oldest first
 	restoredOffset time.Duration
 	restored       bool
-	onSample       func()
+	onUpdate       func()
 	changes        chan struct{}
 	initialFloor   sample
 	floor          sample
@@ -89,34 +89,45 @@ func (c *Clock) observe(at time.Time) func() {
 	if !measured || !after.Equal(before) {
 		c.signalLocked()
 	}
-	return c.onSample
+	return c.onUpdate
 }
 
-// OnSample replaces the function called after each accepted observation. Pass
-// nil to clear it. Observe calls the selected function synchronously and
-// outside the clock's lock, so it may call Clock methods. Concurrent observations
+// OnUpdate replaces the function called after each accepted observation and
+// each raise of the trusted lower bound. Pass nil to clear it. Observe and
+// Raise call the selected function synchronously and outside the clock's lock,
+// so it may call Clock methods. Restore does not call it. Concurrent updates
 // may call it concurrently. Replacement does not wait for in-flight calls.
 // If the callback persists state, serialize the snapshot and write as a unit.
-func (c *Clock) OnSample(f func()) {
+func (c *Clock) OnUpdate(f func()) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	c.onSample = f
+	c.onUpdate = f
 }
 
 // Raise lifts the trusted lower bound to a time known to have passed, in Unix
 // seconds. The bound advances with the base clock and remains in effect after
-// measurements. A nonpositive, unrepresentable, or earlier time is ignored.
+// measurements. It cannot be lowered, so pass only times that a trusted issuer
+// vouches for, not a source's current time. A nonpositive, unrepresentable, or
+// earlier time is ignored.
 func (c *Clock) Raise(unix int64) {
 	at := unixTime(unix)
 	if at.IsZero() {
 		return
 	}
 
+	if f := c.raise(at); f != nil {
+		f()
+	}
+}
+
+func (c *Clock) raise(at time.Time) func() {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if c.raiseLocked(c.Local(), at) {
-		c.signalLocked()
+	if !c.raiseLocked(c.Local(), at) {
+		return nil
 	}
+	c.signalLocked()
+	return c.onUpdate
 }
 
 func (c *Clock) raiseLocked(now, at time.Time) bool {
@@ -208,38 +219,45 @@ func (c *Clock) AfterFunc(d time.Duration, f func()) timeshim.Timer {
 type State struct {
 	Offset   time.Duration `json:"offset_ns"` // skew before applying bounds
 	Measured bool          `json:"measured"`  // whether Offset represents a measurement
-	Time     int64         `json:"time"`      // bounded wall time in Unix seconds
+	Time     int64         `json:"time"`      // estimate in Unix seconds, before applying bounds
+	Floor    int64         `json:"floor"`     // trusted lower bound in Unix seconds, 0 if none
 }
 
-// State returns the offset, measurement status, and bounded wall time from
-// one base reading.
+// State returns the offset, measurement status, estimate, and trusted lower
+// bound from one base reading. The initial lower bound is not part of it.
 func (c *Clock) State() State {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	now := c.Local()
 	estimate, measured := c.estimateLocked(now)
-	return State{
+	s := State{
 		Offset:   estimate.Sub(now.Round(0)),
 		Measured: measured,
-		Time:     c.applyFloorLocked(now, estimate, measured).Unix(),
+		Time:     estimate.Unix(),
 	}
+	if !c.floor.reference.IsZero() {
+		s.Floor = c.floor.project(now).Unix()
+	}
+	return s
 }
 
-// Restore raises the trusted lower bound to the snapshot's time. It accepts
-// the snapshot's measured offset only if there are no live observations and
-// the local wall time plus that offset is at or after the snapshot's time.
-// An offset at a duration limit may have saturated, so it is not restored.
-// Use a trusted snapshot. A nonpositive or unrepresentable time is ignored.
+// Restore raises the trusted lower bound to the snapshot's Floor. The
+// snapshot's Time is an estimate and never becomes a bound. Restore accepts
+// the measured offset only if there are no live observations and the base
+// clock appears to have kept time since the snapshot: its wall time is not
+// before the initial lower bound, which would mean that it was never set, and
+// the wall time plus the offset is at or after Time. An offset at a duration
+// limit may have saturated, so it is not restored. Use a trusted snapshot.
+// Nonpositive or unrepresentable times are ignored.
 func (c *Clock) Restore(s State) {
-	at := unixTime(s.Time)
-	if at.IsZero() {
-		return
-	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	now := c.Local()
-	changed := c.raiseLocked(now, at)
-	if len(c.observations) == 0 && s.reusableAt(now, at) {
+	changed := false
+	if floor := unixTime(s.Floor); !floor.IsZero() {
+		changed = c.raiseLocked(now, floor)
+	}
+	if len(c.observations) == 0 && c.reusableLocked(s, now) {
 		changed = changed || !c.restored || s.Offset != c.restoredOffset
 		c.restoredOffset, c.restored = s.Offset, true
 	}
@@ -248,8 +266,15 @@ func (c *Clock) Restore(s State) {
 	}
 }
 
-func (s State) reusableAt(local, at time.Time) bool {
-	return s.Measured && s.Offset != math.MinInt64 && s.Offset != math.MaxInt64 && !local.Round(0).Add(s.Offset).Before(at)
+func (c *Clock) reusableLocked(s State, now time.Time) bool {
+	at, local := unixTime(s.Time), now.Round(0)
+	if !s.Measured || at.IsZero() || s.Offset == math.MinInt64 || s.Offset == math.MaxInt64 {
+		return false
+	}
+	if !c.initialFloor.reference.IsZero() && local.Before(c.initialFloor.project(now)) {
+		return false
+	}
+	return !local.Add(s.Offset).Before(at)
 }
 
 // Changes returns a channel that closes when Observe, Raise, or Restore first

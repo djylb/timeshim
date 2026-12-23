@@ -94,14 +94,22 @@ func correctedNow(knownPast, observed time.Time) time.Time {
   observations and lower bounds forward using elapsed time on the base
   clock. `New` accepts an initial lower bound used until an offset is
   available, while a bound recorded by `Raise` continues to apply.
+- An observation is an estimate that later ones can correct in either
+  direction. A bound from `Raise` never falls, so pass only times that a
+  trusted issuer vouches for, such as the issue time of a verified
+  signature.
 - `Now` returns wall time and may step after a correction. Use `Local`
   or the base clock to measure elapsed time. `AfterFunc` delegates to
   the base clock, so a correction leaves an armed timer's delay intact.
 - Store the snapshot from `State` and pass it to `Restore` at startup.
-  The caller owns serialization and storage. `OnSample` registers a
-  synchronous callback that runs outside the clock's lock. Concurrent
-  observations can run callbacks concurrently, so serialize snapshot
-  and write together if your store needs ordered updates.
+  The snapshot keeps the estimate and the bound from `Raise` apart, and
+  only the latter is restored as a bound. The measured offset is reused
+  if the base clock kept time in between.
+  The caller owns serialization and storage. `OnUpdate` registers a
+  synchronous callback for observations and raised bounds that runs
+  outside the clock's lock. Concurrent updates can run callbacks
+  concurrently, so serialize snapshot and write together if your store
+  needs ordered updates.
 - Obtain `Changes` before computing a wall-clock deadline. A correction
   closes the channel and lets waiters recompute the deadline. Get a new
   channel after each close. The clock starts no background work. Call
