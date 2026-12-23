@@ -144,3 +144,61 @@ func TestVirtualTime(t *testing.T) {
 		}
 	})
 }
+
+// Reset takes nothing over from the former source, and no alarm sees the local
+// time between the two.
+func TestReset(t *testing.T) {
+	m := &machine{Fake: timeshim.NewFake(start.AddDate(1, 0, 0))} // a year ahead
+	c := New(m, start.AddDate(0, 0, -30).Unix())
+	c.Raise(start.AddDate(10, 0, 0).Unix())
+	c.Observe(start.AddDate(10, 0, 0).Unix())
+	c.Reset(start.AddDate(0, 0, -1).Unix(), start.Unix())
+	if got := c.Now(); !got.Equal(start) {
+		t.Fatalf("now %v, want %v", got, start)
+	}
+	if s := c.State(); !s.Measured || s.Floor != start.AddDate(0, 0, -1).Unix() {
+		t.Fatalf("state %+v", s)
+	}
+
+	fired, updates, changed := false, 0, c.Changes()
+	c.AtFunc(start.Add(time.Hour), func() { fired = true })
+	c.OnUpdate(func() { updates++ })
+	c.Reset(0, start.Add(time.Minute).Unix())
+	m.run(0)
+	select {
+	case <-changed:
+	default:
+		t.Fatal("no change")
+	}
+	if fired || updates != 1 || c.State().Floor != 0 {
+		t.Fatalf("fired %v, %d updates, state %+v", fired, updates, c.State())
+	}
+	m.run(59 * time.Minute)
+	if !fired {
+		t.Fatal("the alarm does not follow the new source")
+	}
+
+	c.Restore(State{Offset: time.Hour, Measured: true, Time: start.Unix()})
+	c.Reset(0, 0)
+	if c.Measured() || !c.Now().Equal(m.Now().Round(0)) {
+		t.Fatalf("now %v, measured %v", c.Now(), c.Measured())
+	}
+}
+
+func TestBound(t *testing.T) {
+	m := &machine{Fake: timeshim.NewFake(start)}
+	if got := New(m, 0).Bound(); !got.IsZero() {
+		t.Fatalf("bound %v without one", got)
+	}
+	c := New(m, start.AddDate(0, 0, -30).Unix())
+	m.run(time.Hour)
+	c.Observe(start.AddDate(1, 0, 0).Unix())
+	if got, want := c.Bound(), start.AddDate(0, 0, -30).Add(time.Hour); !got.Equal(want) {
+		t.Fatalf("initial bound %v, want %v", got, want)
+	}
+	c.Raise(start.Unix())
+	m.run(time.Hour)
+	if got, want := c.Bound(), start.Add(time.Hour); !got.Equal(want) {
+		t.Fatalf("raised bound %v, want %v", got, want)
+	}
+}

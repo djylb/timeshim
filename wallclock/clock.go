@@ -149,12 +149,13 @@ func (c *Clock) observe(at time.Time) func() {
 	return c.onUpdate
 }
 
-// OnUpdate replaces the function called after each accepted observation and
-// each raise of the trusted lower bound. Pass nil to clear it. Observe and
-// Raise call the selected function synchronously and outside the clock's lock,
-// so it may call Clock methods. Restore does not call it. Concurrent updates
-// may call it concurrently. Replacement does not wait for in-flight calls.
-// If the callback persists state, serialize the snapshot and write as a unit.
+// OnUpdate replaces the function called after each accepted observation, each
+// raise of the trusted lower bound and each Reset. Pass nil to clear it.
+// Observe, Raise and Reset call the selected function synchronously and outside
+// the clock's lock, so it may call Clock methods. Restore does not call it.
+// Concurrent updates may call it concurrently. Replacement does not wait for
+// in-flight calls. If the callback persists state, serialize the snapshot and
+// write as a unit.
 func (c *Clock) OnUpdate(f func()) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -163,7 +164,7 @@ func (c *Clock) OnUpdate(f func()) {
 
 // Raise lifts the trusted lower bound to a time known to have passed, in Unix
 // seconds. The bound advances with time and remains in effect after
-// measurements. It cannot be lowered, so pass only times that a trusted issuer
+// measurements. Only Reset lowers it, so pass only times that a trusted issuer
 // vouches for, not a source's current time. A nonpositive, unrepresentable, or
 // earlier time is ignored.
 func (c *Clock) Raise(unix int64) {
@@ -195,6 +196,55 @@ func (c *Clock) raiseLocked(now reading, at time.Time) bool {
 	}
 	c.floor = sample{taken: now, reference: at}
 	return true
+}
+
+// Reset forgets every observation, the restored offset and the trusted lower
+// bound, then raises the bound to floorUnix and observes observedUnix, as
+// Raise and Observe do. Use it when the clock passes to another trusted
+// issuer, whose times say nothing about the former one's. It is one step: no
+// reading and no alarm sees the clock in between. A nonpositive or
+// unrepresentable time is left out. The initial lower bound stays, and applies
+// again until there is a measurement.
+func (c *Clock) Reset(floorUnix, observedUnix int64) {
+	f := c.reset(unixTime(floorUnix), unixTime(observedUnix))
+	c.wakeAlarms()
+	if f != nil {
+		f()
+	}
+}
+
+func (c *Clock) reset(floor, observed time.Time) func() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	now := c.read()
+	c.observations, c.restoredOffset, c.restored, c.floor = nil, 0, false, sample{}
+	if !floor.IsZero() {
+		c.raiseLocked(now, floor)
+	}
+	if !observed.IsZero() {
+		c.observations = append(c.observations, sample{taken: now, reference: observed})
+	}
+	c.signalLocked()
+	return c.onUpdate
+}
+
+// Bound returns the time that has certainly been reached: the later of the
+// initial and the trusted lower bound, both advanced to now. It uses neither
+// the local wall time nor observations, and is the zero time if there is no
+// bound.
+func (c *Clock) Bound() time.Time {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	now := c.read()
+	var at time.Time
+	for _, floor := range []sample{c.initialFloor, c.floor} {
+		if !floor.reference.IsZero() {
+			if b := floor.bound(now); b.After(at) {
+				at = b
+			}
+		}
+	}
+	return at
 }
 
 // Measured reports whether a live observation or restored offset is available.
@@ -402,9 +452,9 @@ func (c *Clock) reusableLocked(s State, now reading) bool {
 	return !local.Add(s.Offset).Before(at)
 }
 
-// Changes returns a channel that closes when Observe, Raise, or Restore first
-// makes a measurement available, changes the correction, or raises the trusted
-// lower bound. Obtain the channel before reading Now to subscribe without
+// Changes returns a channel that closes on the next Reset, or when Observe,
+// Raise, or Restore first makes a measurement available, changes the
+// correction, or raises the trusted lower bound. Obtain the channel before reading Now to subscribe without
 // missing a correction between the read and the wait. After a close, call
 // Changes again. A subscriber can stop waiting without unregistering. Base
 // time may advance or step without a notification. Recompute any absolute
