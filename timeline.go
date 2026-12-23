@@ -59,6 +59,16 @@ func (t *Timeline) Origin() time.Time { return t.origin }
 // Now returns the origin plus the time that has passed since.
 func (t *Timeline) Now() time.Time { return t.at(t.read()) }
 
+// Check is Now, but looks for sleep at once. Use it where a time that lacks the
+// last sleep for a second would do harm: to compare with another clock, or as
+// the time of an [Alarms], which reads it when the machine wakes up.
+func (t *Timeline) Check() time.Time {
+	if t.counted {
+		t.countSleep()
+	}
+	return t.Now()
+}
+
 // At is Now for a reading of the clock's Now that the caller already has. A
 // clock whose Now follows the wall clock, such as a wallclock.Clock or a view
 // made by Wall, is read again.

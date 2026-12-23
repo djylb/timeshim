@@ -1,7 +1,10 @@
 package timeshim
 
 import (
+	"cmp"
 	"container/heap"
+	"maps"
+	"slices"
 	"sync"
 	"time"
 )
@@ -22,8 +25,13 @@ type AlarmClock interface {
 	// started and cannot be stopped. The Timer's Reset(d) sets the alarm for
 	// WallNow plus d, so it follows the wall clock too.
 	AtFunc(at time.Time, f func()) Timer
-	// Wake looks for due alarms now. Call it when the machine wakes up.
+	// Wake looks for due alarms now, on the clocks below and above too. Call
+	// it when the machine wakes up.
 	Wake()
+	// OnWake calls f after each Wake, and after each correction of WallNow
+	// that the clock knows of, until stop is called. A call under way may
+	// still finish then. Alarms on top of the clock use it to follow.
+	OnWake(f func()) (stop func())
 }
 
 // Wall returns a view of c on which timers and deadlines follow the wall time
@@ -55,6 +63,15 @@ func Wake(c Clock) {
 	if a, ok := c.(AlarmClock); ok {
 		a.Wake()
 	}
+}
+
+// OnWake calls the OnWake method of an AlarmClock. On other clocks it does
+// nothing, as they know of no change.
+func OnWake(c Clock, f func()) func() {
+	if a, ok := c.(AlarmClock); ok {
+		return a.OnWake(f)
+	}
+	return func() {}
 }
 
 type wallView struct{ AlarmClock }
@@ -95,8 +112,9 @@ func direct(c Clock) Clock {
 // base clock, set for the earliest alarm, but for a minute at most, so sleep
 // and changes of the wall clock are noticed within a minute or by Wake. The
 // timer never wakes a sleeping machine, and without pending alarms there is
-// none. On a Fake and in a testing/synctest bubble only timers move the time,
-// and the timer is set for the alarm alone.
+// none. Over another AlarmClock, a Wake of that clock and its corrections reach
+// the alarms too. On a Fake and in a testing/synctest bubble only timers move
+// the time, and the timer is set for the alarm alone.
 //
 // Alarms that are due together start in the order of their times, each in its
 // own goroutine; which of them runs first is up to the scheduler. On a Fake a
@@ -108,11 +126,15 @@ func direct(c Clock) Clock {
 type Alarms struct {
 	base Clock
 	now  func() time.Time // nil: base.Now
+	step time.Duration    // longest wait between two checks, 0: alarmCheck
 
 	mu    sync.Mutex
 	queue alarmQueue
 	seq   uint64
 	timer Timer // of the base clock, nil if no alarm is pending
+
+	above  map[*func()]struct{} // set by OnWake
+	unlink func()               // ends OnWake of the base, nil if not in use
 }
 
 // NewAlarms returns alarms on base, Real if nil. The function now, base.Now if
@@ -120,6 +142,14 @@ type Alarms struct {
 // use and must not use the Alarms. If the time it tells is corrected, call Wake.
 func NewAlarms(base Clock, now func() time.Time) *Alarms {
 	return &Alarms{base: base, now: now}
+}
+
+// CheckEvery sets how long a change of the wall clock or a sleep may go
+// unnoticed without a call of Wake, a minute if d is not positive. Call it
+// before the first alarm. It returns a.
+func (a *Alarms) CheckEvery(d time.Duration) *Alarms {
+	a.step = max(d, 0)
+	return a
 }
 
 // Now returns the base clock's time.
@@ -139,10 +169,61 @@ func (a *Alarms) AtFunc(at time.Time, f func()) Timer {
 	return t
 }
 
-// Wake starts the alarms that are due, on the base clock too.
+// Wake starts the alarms that are due, on the clocks below and above too.
 func (a *Alarms) Wake() {
+	a.mu.Lock()
+	linked := a.unlink != nil
+	a.mu.Unlock()
 	Wake(Or(a.base))
-	a.check()
+	if !linked { // otherwise the base has called woken
+		a.woken()
+	}
+}
+
+// OnWake calls f after each Wake until the function it returns is called.
+func (a *Alarms) OnWake(f func()) func() {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.above == nil {
+		a.above = make(map[*func()]struct{})
+	}
+	key := &f
+	a.above[key] = struct{}{}
+	a.linkLocked()
+	return func() {
+		a.mu.Lock()
+		defer a.mu.Unlock()
+		delete(a.above, key)
+		a.linkLocked()
+	}
+}
+
+func (a *Alarms) woken() {
+	a.mu.Lock()
+	a.checkLocked()
+	above := slices.Collect(maps.Keys(a.above))
+	a.mu.Unlock()
+	for _, f := range above {
+		(*f)()
+	}
+}
+
+// linkLocked follows the base while an alarm or a clock above needs it, so
+// that an idle Alarms is not kept alive by its base. Locks are taken from the
+// top down, and calls from below run without the lock of the clock below.
+func (a *Alarms) linkLocked() {
+	base, ok := Or(a.base).(AlarmClock)
+	if !ok {
+		return
+	}
+	if len(a.queue) == 0 && len(a.above) == 0 {
+		if a.unlink != nil {
+			a.unlink()
+			a.unlink = nil
+		}
+	} else if a.unlink == nil {
+		a.unlink = base.OnWake(a.woken)
+	}
 }
 
 // WallNow returns the wall time that alarms wait for.
@@ -170,6 +251,7 @@ func (a *Alarms) checkLocked() {
 			a.start(t.f)
 		}
 	}
+	a.linkLocked()
 	if len(a.queue) > 0 {
 		a.setLocked(a.queue[0].at.Sub(now))
 	} else if a.timer != nil {
@@ -183,7 +265,7 @@ func (a *Alarms) checkLocked() {
 func (a *Alarms) setLocked(d time.Duration) {
 	base := direct(a)
 	if !movedByTimers(base) {
-		d = min(d, alarmCheck)
+		d = min(d, cmp.Or(a.step, alarmCheck))
 	}
 	if a.timer == nil {
 		a.timer = base.AfterFunc(d, a.check)

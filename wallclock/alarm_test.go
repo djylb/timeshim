@@ -91,3 +91,26 @@ func TestTimelineIgnoresCorrection(t *testing.T) {
 		}
 	}
 }
+
+// A correction reaches alarms on top of the clock, and so does a Wake of the
+// clock below it.
+func TestAlarmsAboveFollow(t *testing.T) {
+	m := &machine{Fake: timeshim.NewFake(start)}
+	low := timeshim.NewAlarms(m, nil)
+	c := New(low, 0)
+	above := timeshim.NewAlarms(c, nil)
+	fired := 0
+	above.AtFunc(start.Add(time.Hour), func() { fired++ })
+	c.Observe(start.Add(2 * time.Hour).Unix())
+	m.run(0)
+	if fired != 1 {
+		t.Fatal("not fired after the correction")
+	}
+	above.AtFunc(start.Add(10*time.Hour), func() { fired++ })
+	m.elapsed += 8 * time.Hour
+	low.Wake()
+	m.run(0)
+	if fired != 2 || m.Pending() != 0 {
+		t.Fatalf("fired %d times, %d timers left", fired, m.Pending())
+	}
+}

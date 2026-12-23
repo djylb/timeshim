@@ -82,8 +82,9 @@ Use the view for deadlines only: a timeout or a retry on it would wait
 longer if the wall clock was set back. All alarms share
 one timer, which looks again at least once a minute while an alarm is
 pending. `Wake(clk)` looks at once; call it when the system reports that it
-woke up. A `wallclock.Clock` is an `AlarmClock` too and judges alarms by its
-corrected time.
+woke up. A call on any clock of a stack reaches the alarms of all of them.
+`CheckEvery` shortens the minute. A `wallclock.Clock` is an `AlarmClock` too
+and judges alarms by its corrected time.
 
 `Wall(timeshim.Real)` works, but each call makes alarms of its own, which
 share no timer and which `Wake` does not reach. `Wall` returns other clocks

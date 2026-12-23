@@ -296,17 +296,25 @@ func (c *Clock) WallNow() time.Time { return c.Now() }
 // AtFunc calls f in its own goroutine once Now is at or later, as an alarm of
 // [timeshim.Alarms]. A correction takes effect at once.
 func (c *Clock) AtFunc(at time.Time, f func()) timeshim.Timer {
+	return c.useAlarms().AtFunc(at, f)
+}
+
+// OnWake calls f after each Wake, Observe, Restore and Raise until the function
+// it returns is called, also if they did not change Now. Alarms on top of the
+// clock use it.
+func (c *Clock) OnWake(f func()) func() { return c.useAlarms().OnWake(f) }
+
+func (c *Clock) useAlarms() *timeshim.Alarms {
 	c.mu.Lock()
+	defer c.mu.Unlock()
 	if c.alarms == nil {
 		c.alarms = timeshim.NewAlarms(c.base, c.Now)
 	}
-	alarms := c.alarms
-	c.mu.Unlock()
-	return alarms.AtFunc(at, f)
+	return c.alarms
 }
 
-// Wake looks for due alarms now, on the base clock too. Call it when the
-// machine wakes up.
+// Wake looks for due alarms now, on the clocks below and above too. Call it
+// when the machine wakes up.
 func (c *Clock) Wake() {
 	if !c.wakeAlarms() {
 		timeshim.Wake(timeshim.Or(c.base))

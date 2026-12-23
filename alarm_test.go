@@ -359,3 +359,89 @@ func TestTimelineOfWallView(t *testing.T) {
 		t.Fatalf("setting the wall clock moved the timeline to %v, %v", now, at)
 	}
 }
+
+func TestTimelineCheck(t *testing.T) {
+	d := newDevice()
+	l := timeshim.NewTimeline(d)
+	d.Advance(time.Second)
+	l.Now()
+	d.slept += 8 * time.Hour
+	d.Advance(time.Millisecond)
+	if got := l.Check().Sub(l.Origin()); got != 8*time.Hour+time.Second+time.Millisecond {
+		t.Fatalf("right after sleep: %v", got)
+	}
+}
+
+// A Wake at either end of a stack of clocks reaches the alarms of all, and
+// clocks without alarms are not kept.
+func TestWakeReachesAll(t *testing.T) {
+	d := newDevice()
+	low := timeshim.NewAlarms(d, nil)
+	middle := timeshim.NewAlarms(low, nil)
+	high := timeshim.NewAlarms(middle, nil)
+	for _, c := range []*timeshim.Alarms{low, middle, high} {
+		fired := 0
+		at := d.Now().Add(time.Hour)
+		low.AtFunc(at, func() { fired++ })
+		high.AtFunc(at, func() { fired++ })
+		d.sleep(time.Hour)
+		c.Wake()
+		d.Advance(0)
+		if fired != 2 {
+			t.Fatalf("%d of 2 alarms after Wake", fired)
+		}
+		checkPending(t, d.Fake, 0)
+	}
+	calls := 0
+	timeshim.OnWake(d, func() { t.Error("a plain clock called") })()
+	stop := timeshim.OnWake(timeshim.Wall(high), func() { calls++ })
+	low.Wake()
+	high.Wake()
+	stop()
+	low.Wake()
+	if calls != 2 {
+		t.Fatalf("OnWake called %d times, want 2", calls)
+	}
+}
+
+// Wakes from below run against changes from above without a deadlock.
+func TestWakeRace(t *testing.T) {
+	d := newDevice()
+	low := timeshim.NewAlarms(d, nil)
+	high := timeshim.NewAlarms(low, nil)
+	at := d.Now().Add(time.Hour)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for range 2000 {
+			low.Wake()
+			high.Wake()
+		}
+	}()
+	for range 2000 {
+		if !high.AtFunc(at, func() {}).Stop() {
+			t.Error("not pending before its time")
+		}
+	}
+	<-done
+	checkPending(t, d.Fake, 0)
+}
+
+// Steps in both directions are noticed in the time that CheckEvery sets.
+func TestCheckEvery(t *testing.T) {
+	d := newDevice()
+	a := timeshim.NewAlarms(d, nil).CheckEvery(time.Second)
+	fired := false
+	a.AtFunc(d.Now().Add(time.Hour), func() { fired = true })
+	d.moved -= 24 * time.Hour
+	d.Advance(10 * time.Second)
+	if fired {
+		t.Fatal("fired early")
+	}
+	d.moved += 25 * time.Hour
+	d.Advance(time.Second)
+	if !fired {
+		t.Fatal("step not noticed within a second")
+	}
+	checkPending(t, d.Fake, 0)
+}
