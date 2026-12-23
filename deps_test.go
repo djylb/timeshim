@@ -7,9 +7,9 @@ import (
 	"testing"
 )
 
-// TestDependencies checks that every package, tests included, depends on
-// the standard library, golang.org/x/sys and this module alone.
-func TestDependencies(t *testing.T) {
+// TestStandardLibraryOnly checks that every package, tests included,
+// depends on the standard library and this module alone.
+func TestStandardLibraryOnly(t *testing.T) {
 	if runtime.GOOS == "js" || runtime.GOOS == "wasip1" {
 		t.Skip("cannot run the go command")
 	}
@@ -24,21 +24,19 @@ func TestDependencies(t *testing.T) {
 	}
 	for line := range strings.Lines(string(out)) {
 		path, owner, ok := strings.Cut(strings.TrimSpace(line), "\t")
-		if path != "" && (!ok || !allowedModule(owner)) {
-			t.Errorf("unexpected dependency: %s", path)
+		if path != "" && (!ok || !ownModule(owner)) {
+			t.Errorf("dependency outside the standard library: %s", path)
 		}
 	}
 }
 
 const modulePath = "github.com/djylb/timeshim"
 
-func allowedModule(owner string) bool {
-	return owner == "true\t"+modulePath || owner == "false\tgolang.org/x/sys"
-}
+func ownModule(owner string) bool { return owner == "true\t"+modulePath }
 
 func TestSimilarModuleNames(t *testing.T) {
 	for _, suffix := range []string{"_extra", ".other", "/nested"} {
-		if allowedModule("true\t" + modulePath + suffix) {
+		if ownModule("true\t" + modulePath + suffix) {
 			t.Error(suffix)
 		}
 	}

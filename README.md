@@ -2,7 +2,7 @@
 
 Injectable clocks for timers, deadlines, and wall time. Production can use
 the system clock, and tests can advance a fake clock explicitly. Requires
-Go 1.26 and depends only on the standard library and `golang.org/x/sys`.
+Go 1.26 and depends only on the standard library.
 
 | Package | Contents |
 | --- | --- |

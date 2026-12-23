@@ -5,8 +5,7 @@
   tests (`GOOS=js GOARCH=wasm go test ./...` with
   `$(go env GOROOT)/lib/wasm` on `PATH`) must pass. Give every test run a
   `-timeout`.
-- Standard library and `golang.org/x/sys` only, also for tests; `deps_test.go`
-  checks it.
+- Standard library only, also for tests; `deps_test.go` checks it.
 - `Fake` never holds its lock while calling a timer's function, and never
   moves backwards.
 - Keep the names and semantics of the `time` package; `Real` calls `time`
