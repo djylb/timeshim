@@ -5,9 +5,12 @@ import (
 	"time"
 )
 
-// timelineCheck is how often a Timeline looks for sleep, and the least sleep
-// it counts, which is more than two clocks of the system drift apart between
-// checks.
+// timelineCheck is how often a Timeline looks for sleep, and the least growth
+// of the time asleep that it counts. That time is a difference of two clocks
+// since the origin, so it holds the coarse steps of their readings and all
+// drift between them since then. The steps stay below this limit. Systems run
+// both clocks at one rate; if they did not, the drift would be counted in
+// steps of this size, which keeps to the elapsed time.
 const timelineCheck = time.Second
 
 // Timeline tells time that advances with the time that passes, sleep included,
@@ -15,33 +18,39 @@ const timelineCheck = time.Second
 // and leases on paths that read it often: a reading costs one of the clock,
 // and sleep is looked for once a second, so it is counted at most a second
 // after waking. Sleep is counted if the clock is an [ElapsedClock] and has a
-// reading. A Timeline is safe for concurrent use.
+// reading.
+//
+// The clock's Now must carry a monotonic reading, as that of Real does, or the
+// clock must have a method Local() time.Time that returns such a time, as a
+// wallclock.Clock does. Otherwise changes of the wall clock move the timeline.
+// Alarms and views made by Wall are seen through to the clock below them. A
+// Timeline is safe for concurrent use.
 type Timeline struct {
 	clock   Clock
-	local   func() time.Time // set if Now of the clock is corrected
+	read    func() time.Time // the time below any correction
 	origin  time.Time
 	start   time.Duration // the clock's elapsed time at origin
 	counted bool
+	reread  bool         // Now of the given clock is another time than read
 	checked atomic.Int64 // time awake at the last check
 	slept   atomic.Int64
 }
 
 // NewTimeline returns a timeline that begins at c's current time.
 func NewTimeline(c Clock) *Timeline {
-	t := &Timeline{clock: c}
+	view, reread := c.(wallView)
+	if reread {
+		c = view.AlarmClock
+	}
+	c = direct(c)
+	t := &Timeline{clock: c, read: c.Now, reread: reread}
 	if l, ok := c.(interface{ Local() time.Time }); ok {
-		t.local = l.Local // the uncorrected time of a wallclock.Clock
+		t.read, t.reread = l.Local, true
 	}
-	t.start, t.counted = elapsedOf(c)
+	// A delay between the readings must not look like sleep.
 	t.origin = t.read()
+	t.start, t.counted = elapsedOf(c)
 	return t
-}
-
-func (t *Timeline) read() time.Time {
-	if t.local != nil {
-		return t.local()
-	}
-	return t.clock.Now()
 }
 
 // Origin returns the time the timeline began at.
@@ -51,10 +60,11 @@ func (t *Timeline) Origin() time.Time { return t.origin }
 func (t *Timeline) Now() time.Time { return t.at(t.read()) }
 
 // At is Now for a reading of the clock's Now that the caller already has. A
-// clock that corrects its time, such as a wallclock.Clock, is read again.
+// clock whose Now follows the wall clock, such as a wallclock.Clock or a view
+// made by Wall, is read again.
 func (t *Timeline) At(now time.Time) time.Time {
-	if t.local != nil {
-		now = t.local()
+	if t.reread {
+		now = t.read()
 	}
 	return t.at(now)
 }

@@ -77,15 +77,23 @@ t := timeshim.AfterFuncAt(timeshim.Wall(clk), expires, closeSession)
 
 `Wall(c)` is a view of the clock on which `AfterFuncAt`, `ResetAt`,
 `NewTimerAt`, `WithDeadline` and the other helpers wait until the wall time
-is reached. Timers on `clk` itself stay ordinary timers. All alarms share
+is reached. Without `Wall` they wait for an ordinary delay, on `clk` too.
+Use the view for deadlines only: a timeout or a retry on it would wait
+longer if the wall clock was set back. All alarms share
 one timer, which looks again at least once a minute while an alarm is
 pending. `Wake(clk)` looks at once; call it when the system reports that it
 woke up. A `wallclock.Clock` is an `AlarmClock` too and judges alarms by its
-corrected time. `Wall` returns other clocks unchanged, so a `Fake` works as
-before.
+corrected time.
+
+`Wall(timeshim.Real)` works, but each call makes alarms of its own, which
+share no timer and which `Wake` does not reach. `Wall` returns other clocks
+that are not an `AlarmClock` unchanged, so a `Fake` works as before, and so
+does a clock of your own.
 
 A `Timeline` tells time for ages, idle times and leases: it counts sleep and
-is not moved by changes of the wall clock.
+is not moved by changes of the wall clock. The clock's `Now` needs a
+monotonic reading for that, or the clock a method `Local` that has one, as
+`wallclock.Clock` does.
 
 On `Real` these helpers use system timers and contexts directly.
 `Sleep` waits on a stoppable timer so cancellation can wake it.

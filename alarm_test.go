@@ -134,15 +134,15 @@ func TestManyAlarms(t *testing.T) {
 		timers[n] = a.AtFunc(begin.Add(time.Duration(n/2)*time.Second), func() { started = append(started, n) })
 	}
 	checkPending(t, d.Fake, 1)
-	d.sleep(24 * time.Hour)
+	const due = count - 2 // all but the last pair
+	d.sleep(time.Hour + (due/2-1)*time.Second)
 	a.Wake()
-	a.Wake()
-	d.Advance(0)
-	if n := len(started); n == 0 || n > 100 {
-		t.Fatalf("%d alarms started at once", n)
-	}
 	if timers[0].Stop() || !timers[count-1].Stop() {
 		t.Fatal("Stop must prevent exactly the alarms that have not started")
+	}
+	d.Advance(0)
+	if len(started) != due {
+		t.Fatalf("%d alarms started, want %d", len(started), due)
 	}
 	d.Advance(time.Second)
 	if len(started) != count-1 {
@@ -272,24 +272,55 @@ func TestWallViewOfOwnTime(t *testing.T) {
 	checkPending(t, d.Fake, 0)
 }
 
+// A clock around Alarms keeps the time its alarms wait for, ahead or behind.
+func TestWallViewOfWrappedAlarms(t *testing.T) {
+	for _, ahead := range []time.Duration{-time.Hour, time.Hour} {
+		d := newDevice()
+		c := struct{ *timeshim.Alarms }{timeshim.NewAlarms(d, func() time.Time { return d.Now().Add(ahead) })}
+		wall := timeshim.Wall(c)
+		at := c.WallNow().Add(time.Minute)
+		ctx, cancel := timeshim.WithDeadline(t.Context(), wall, at)
+		timer := timeshim.NewTimerAt(wall, at)
+		d.Advance(time.Minute - 1)
+		if ctx.Err() != nil || len(timer.C) != 0 {
+			t.Fatal("due early")
+		}
+		d.Advance(1)
+		if ctx.Err() == nil || len(timer.C) != 1 {
+			t.Fatal("not due at its wall time")
+		}
+		cancel()
+		checkPending(t, d.Fake, 0)
+	}
+}
+
 func TestWallOfOtherClocks(t *testing.T) {
 	f := timeshim.NewFake(alarmStart)
-	if timeshim.Wall(f) != timeshim.Clock(f) || timeshim.Wall(timeshim.Real) != timeshim.Clock(timeshim.Real) {
+	if timeshim.Wall(f) != timeshim.Clock(f) {
 		t.Fatal("Wall changed a clock without alarms")
 	}
 	timeshim.Wake(f)
+	if _, ok := timeshim.Wall(timeshim.Real).(timeshim.AlarmClock); !ok {
+		t.Fatal("a view of Real has no alarms")
+	}
 }
 
+// One Alarms may serve a bubble and the time before and after it.
 func TestAlarmsInBubble(t *testing.T) {
+	var a timeshim.Alarms
+	outside := func() { a.AtFunc(time.Now().Add(time.Hour), func() {}).Stop() }
+	outside()
 	synctest.Test(t, func(t *testing.T) {
-		var a timeshim.Alarms
-		began := time.Now()
-		timer := timeshim.NewTimerAt(timeshim.Wall(&a), began.Add(5*time.Hour))
-		<-timer.C
-		if d := time.Since(began); d != 5*time.Hour {
-			t.Fatalf("fired after %v", d)
+		for _, c := range []timeshim.Clock{&a, timeshim.Real} {
+			began := time.Now()
+			timer := timeshim.NewTimerAt(timeshim.Wall(c), began.Add(5*time.Hour))
+			<-timer.C
+			if d := time.Since(began); d != 5*time.Hour {
+				t.Fatalf("fired after %v", d)
+			}
 		}
 	})
+	outside()
 }
 
 func TestTimeline(t *testing.T) {
@@ -313,5 +344,18 @@ func TestTimeline(t *testing.T) {
 	d.Advance(time.Millisecond)
 	if got := l.Now().Sub(l.Origin()); got != 8*time.Hour+3*time.Second+time.Millisecond {
 		t.Fatalf("sleep was looked for more than once a second: %v", got)
+	}
+}
+
+// A timeline sees through a view to the time that nobody sets.
+func TestTimelineOfWallView(t *testing.T) {
+	d := newDevice()
+	var set time.Duration
+	wall := timeshim.Wall(timeshim.NewAlarms(d, func() time.Time { return d.Now().Add(set) }))
+	l := timeshim.NewTimeline(wall)
+	set = time.Hour
+	d.Advance(time.Second)
+	if now, at := l.Now(), l.At(wall.Now()); now.Sub(l.Origin()) != time.Second || !at.Equal(now) {
+		t.Fatalf("setting the wall clock moved the timeline to %v, %v", now, at)
 	}
 }

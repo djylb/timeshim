@@ -6,23 +6,21 @@ import (
 	"time"
 )
 
-const (
-	// alarmCheck bounds how late an alarm notices that the machine slept or
-	// that its wall clock was set, if nobody calls Wake.
-	alarmCheck = time.Minute
-	// After a long sleep many alarms can be due together. They start in
-	// groups with a pause in between, which leaves room for other work:
-	// 10 000 alarms start within a second.
-	alarmBurst = 100
-	alarmPause = 10 * time.Millisecond
-)
+// alarmCheck bounds how late an alarm notices that the machine slept or that
+// its wall clock was set, if nobody calls Wake.
+const alarmCheck = time.Minute
 
 // AlarmClock is a Clock that also calls functions at a wall time.
 type AlarmClock interface {
 	Clock
-	// AtFunc calls f in its own goroutine, as AfterFunc does, once the wall
-	// time is at or later, also if the machine slept or the wall clock was
-	// set in between. A wall time that has been reached is due at once.
+	// WallNow returns the wall time that alarms wait for. It can differ from
+	// Now, and has no monotonic reading.
+	WallNow() time.Time
+	// AtFunc calls f in its own goroutine, as AfterFunc does, once WallNow is
+	// at or later, also if the machine slept or the wall clock was set in
+	// between. A time that has been reached is due at once: the call has then
+	// started and cannot be stopped. The Timer's Reset(d) sets the alarm for
+	// WallNow plus d, so it follows the wall clock too.
 	AtFunc(at time.Time, f func()) Timer
 	// Wake looks for due alarms now. Call it when the machine wakes up.
 	Wake()
@@ -32,16 +30,24 @@ type AlarmClock interface {
 // of an AlarmClock: AfterFuncAt, ResetAt, NewTimerAt, WithDeadline and the
 // others wait until that time is reached instead of a delay computed once. Use
 // it for a deadline that is a wall time, not for a timeout or a retry, which
-// would wait longer if the wall clock was set back. Any other clock is
-// returned unchanged.
+// would wait longer if the wall clock was set back. Without the view these
+// functions wait for an ordinary delay, on an AlarmClock too.
+//
+// A view of Real has Alarms of its own, so every call makes one more timer
+// that checks once a minute, and Wake does not reach it: share one Alarms
+// instead. Any other clock that is not an AlarmClock, such as a Fake, is
+// returned unchanged, and its AfterFunc alone decides when a deadline is due.
 func Wall(c Clock) Clock {
-	if _, ok := c.(wallView); ok {
+	switch c := c.(type) {
+	case wallView:
+		return c
+	case AlarmClock:
+		return wallView{c}
+	case realClock:
+		return wallView{NewAlarms(c, nil)}
+	default:
 		return c
 	}
-	if a, ok := c.(AlarmClock); ok {
-		return wallView{a}
-	}
-	return c
 }
 
 // Wake calls the Wake method of an AlarmClock and does nothing on other clocks.
@@ -55,12 +61,7 @@ type wallView struct{ AlarmClock }
 
 // Now is the time that alarms wait for. It has no monotonic reading, so that
 // comparisons use the wall time.
-func (w wallView) Now() time.Time {
-	if a, ok := w.AlarmClock.(*Alarms); ok {
-		return a.wallNow()
-	}
-	return w.AlarmClock.Now().Round(0)
-}
+func (w wallView) Now() time.Time { return w.WallNow().Round(0) }
 
 func (w wallView) AfterFunc(d time.Duration, f func()) Timer {
 	return w.AtFunc(w.Now().Add(d), f)
@@ -94,13 +95,13 @@ func direct(c Clock) Clock {
 // base clock, set for the earliest alarm, but for a minute at most, so sleep
 // and changes of the wall clock are noticed within a minute or by Wake. The
 // timer never wakes a sleeping machine, and without pending alarms there is
-// none. If the base's times have no monotonic reading, as in a testing/synctest
-// bubble or on most Fake clocks, only its timers move it and the timer is set
-// for the alarm alone.
+// none. On a Fake and in a testing/synctest bubble only timers move the time,
+// and the timer is set for the alarm alone.
 //
-// Due alarms start in the order of their times. If more than a hundred are due
-// together, the rest follow in groups every ten milliseconds and can be stopped
-// until they start.
+// Alarms that are due together start in the order of their times, each in its
+// own goroutine; which of them runs first is up to the scheduler. On a Fake a
+// due alarm runs in the next Advance, even one of 0, and Stop no longer
+// prevents it.
 //
 // The zero value uses Real. An Alarms is safe for concurrent use and must not
 // be copied after first use.
@@ -108,11 +109,10 @@ type Alarms struct {
 	base Clock
 	now  func() time.Time // nil: base.Now
 
-	mu      sync.Mutex
-	queue   alarmQueue
-	seq     uint64
-	timer   Timer // of the base clock
-	backlog bool  // the timer is set for the next group of due alarms
+	mu    sync.Mutex
+	queue alarmQueue
+	seq   uint64
+	timer Timer // of the base clock, nil if no alarm is pending
 }
 
 // NewAlarms returns alarms on base, Real if nil. The function now, base.Now if
@@ -131,8 +131,8 @@ func (a *Alarms) AfterFunc(d time.Duration, f func()) Timer { return Or(a.base).
 // Elapsed returns the base clock's time including sleep, as [ElapsedClock].
 func (a *Alarms) Elapsed() (time.Duration, bool) { return elapsedOf(Or(a.base)) }
 
-// AtFunc calls f in its own goroutine once the wall time is at or later. The
-// Timer's Reset(d) sets the alarm for the wall time d from now.
+// AtFunc calls f in its own goroutine once WallNow is at or later, as described
+// for [AlarmClock].
 func (a *Alarms) AtFunc(at time.Time, f func()) Timer {
 	t := &alarm{owner: a, f: f, index: -1}
 	t.resetAt(at)
@@ -142,65 +142,66 @@ func (a *Alarms) AtFunc(at time.Time, f func()) Timer {
 // Wake starts the alarms that are due, on the base clock too.
 func (a *Alarms) Wake() {
 	Wake(Or(a.base))
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	a.checkLocked(false)
+	a.check()
 }
 
-func (a *Alarms) wallNow() time.Time {
+// WallNow returns the wall time that alarms wait for.
+func (a *Alarms) WallNow() time.Time {
 	if a.now != nil {
 		return a.now().Round(0)
 	}
 	return a.Now().Round(0)
 }
 
-// onTimer runs when the shared timer fires.
-func (a *Alarms) onTimer() {
+func (a *Alarms) check() {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	a.checkLocked(true)
+	a.checkLocked()
 }
 
-// checkLocked starts the due alarms and sets the timer for the next one. Every
-// change of the timer comes from here, so frequent changes of the earliest
-// alarm cannot put the check off. Only the timer itself continues a backlog.
-func (a *Alarms) checkLocked(timer bool) {
-	if len(a.queue) > 0 && a.backlog && !timer {
-		return
-	}
-	a.backlog = false
+// checkLocked starts the due alarms and sets the timer for the next one.
+func (a *Alarms) checkLocked() {
+	var now time.Time
 	if len(a.queue) > 0 {
-		now := a.wallNow()
-		for range alarmBurst {
-			if len(a.queue) == 0 || a.queue[0].at.After(now) {
-				break
-			}
-			if t, ok := heap.Pop(&a.queue).(*alarm); ok {
-				a.start(t.f)
-			}
-		}
-		if len(a.queue) > 0 {
-			a.setLocked(a.queue[0].at.Sub(now))
-			return
+		now = a.WallNow()
+	}
+	for len(a.queue) > 0 && !a.queue[0].at.After(now) {
+		if t, ok := heap.Pop(&a.queue).(*alarm); ok {
+			a.start(t.f)
 		}
 	}
-	if a.timer != nil {
+	if len(a.queue) > 0 {
+		a.setLocked(a.queue[0].at.Sub(now))
+	} else if a.timer != nil {
 		a.timer.Stop()
+		// A timer made in a synctest bubble must not be used outside it.
+		a.timer = nil
 	}
 }
 
 // setLocked sets the timer for an alarm that is due in d.
 func (a *Alarms) setLocked(d time.Duration) {
 	base := direct(a)
-	if d <= 0 {
-		a.backlog, d = true, alarmPause
-	} else if now := base.Now(); now != now.Round(0) {
+	if !movedByTimers(base) {
 		d = min(d, alarmCheck)
 	}
 	if a.timer == nil {
-		a.timer = base.AfterFunc(d, a.onTimer)
+		a.timer = base.AfterFunc(d, a.check)
 	} else {
 		a.timer.Reset(d)
+	}
+}
+
+// movedByTimers reports whether c's time moves only as its timers do. A Now
+// without a monotonic reading does not show that, as clocks may strip it.
+func movedByTimers(c Clock) bool {
+	switch c := c.(type) {
+	case *Fake:
+		return true
+	case realClock:
+		return !monotonic(c.Now()) // in a testing/synctest bubble
+	default:
+		return false
 	}
 }
 
@@ -230,7 +231,7 @@ func (t *alarm) Stop() bool {
 	defer a.mu.Unlock()
 	pending, first := t.removeLocked()
 	if first {
-		a.checkLocked(false)
+		a.checkLocked()
 	}
 	return pending
 }
@@ -239,7 +240,7 @@ func (t *alarm) Reset(d time.Duration) bool {
 	a := t.owner
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	return t.setLocked(a.wallNow().Add(max(d, 0)))
+	return t.setLocked(a.WallNow().Add(max(d, 0)))
 }
 
 func (t *alarm) resetAt(at time.Time) bool {
@@ -256,7 +257,7 @@ func (t *alarm) setLocked(at time.Time) bool {
 	t.at, t.seq = at, a.seq
 	heap.Push(&a.queue, t)
 	if first || t.index == 0 {
-		a.checkLocked(false)
+		a.checkLocked()
 	}
 	return pending
 }

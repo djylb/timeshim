@@ -23,11 +23,14 @@ type ElapsedClock interface {
 func (realClock) Elapsed() (time.Duration, bool) {
 	// Only a bubble's virtual time lacks a monotonic reading (and wall
 	// time beyond the range in which the time package can carry one).
-	if now := time.Now(); now != now.Round(0) {
+	if monotonic(time.Now()) {
 		return systemElapsed()
 	}
 	return 0, false
 }
+
+// monotonic reports whether t has a monotonic reading.
+func monotonic(t time.Time) bool { return t != t.Round(0) }
 
 func elapsedOf(c Clock) (time.Duration, bool) {
 	if e, ok := c.(ElapsedClock); ok {

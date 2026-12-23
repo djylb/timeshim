@@ -20,9 +20,17 @@ type machine struct {
 
 func (m *machine) Elapsed() (time.Duration, bool) { return m.elapsed, !m.broken }
 
+// run advances in steps no longer than an alarm's check, so that timers firing
+// within Advance find the two times close together.
 func (m *machine) run(d time.Duration) {
-	m.elapsed += d // first, as timers fire within Advance
-	m.Advance(d)
+	for {
+		step := min(d, time.Minute)
+		m.elapsed += step
+		m.Advance(step)
+		if d -= step; d == 0 {
+			return
+		}
+	}
 }
 
 func checkNow(t *testing.T, c *Clock, want time.Time) {

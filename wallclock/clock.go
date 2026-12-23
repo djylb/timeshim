@@ -290,6 +290,9 @@ func (c *Clock) AfterFunc(d time.Duration, f func()) timeshim.Timer {
 	return timeshim.Or(c.base).AfterFunc(d, f)
 }
 
+// WallNow returns Now, the time that alarms wait for.
+func (c *Clock) WallNow() time.Time { return c.Now() }
+
 // AtFunc calls f in its own goroutine once Now is at or later, as an alarm of
 // [timeshim.Alarms]. A correction takes effect at once.
 func (c *Clock) AtFunc(at time.Time, f func()) timeshim.Timer {

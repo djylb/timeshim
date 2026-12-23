@@ -113,13 +113,13 @@ func (s *chanState) fire(gen uint64) {
 		// or the clock may have been corrected backward since it was armed.
 		// Keep a registration until the target is actually reached. A stale
 		// callback after Reset may renew the same target harmlessly.
-		s.timer.Reset(s.at.Sub(now))
+		s.resetWrapped(s.at, s.at.Sub(now))
 		return
 	}
 	s.sendLocked(s.at)
 	if s.period > 0 {
 		if next, ok := nextTick(s.at, now, s.period); ok {
-			s.timer.Reset(next.Sub(now))
+			s.resetWrapped(next, next.Sub(now))
 			s.at, s.pending = next, true
 			return
 		}
@@ -203,12 +203,19 @@ func (s *chanState) armWrapped(at time.Time, d time.Duration) {
 	if s.timer == nil {
 		gen := s.gen
 		s.timer = afterAt(s.clock, at, d, func() { s.fire(gen) })
-	} else if t, ok := s.timer.(*alarm); ok {
-		t.resetAt(at)
 	} else {
-		s.timer.Reset(d)
+		s.resetWrapped(at, d)
 	}
 	s.at = at
+}
+
+// resetWrapped resets a wrapped clock's timer for at, which is d from now.
+func (s *chanState) resetWrapped(at time.Time, d time.Duration) {
+	if t, ok := s.timer.(*alarm); ok {
+		t.resetAt(at)
+		return
+	}
+	s.timer.Reset(d)
 }
 
 // rearmAt is rearm for an absolute target: an at that has passed delivers
@@ -267,7 +274,10 @@ func (s *chanState) armAt(at time.Time) (bool, time.Time) {
 // clock on a Fake: the target is at itself, so an Advance that runs between
 // the caller's reading of Now and this call cannot delay it, and advancing
 // exactly to at calls f. An at that has passed is due at once, as
-// AfterFunc with a delay of zero or less. Other clocks convert at to a delay.
+// AfterFunc with a delay of zero or less. A view made by Wall sets an alarm
+// for the wall time at. Other clocks convert at to a delay, an AlarmClock
+// without the view too, and then sleep or a change of the wall clock can make
+// the call late.
 func AfterFuncAt(c Clock, at time.Time, f func()) Timer {
 	c = direct(c)
 	if fake, ok := c.(*Fake); ok {
