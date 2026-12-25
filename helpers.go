@@ -155,6 +155,9 @@ func (s *chanState) sendLocked(now time.Time) {
 // rearm replaces or stops the registration and drains any unread value.
 // A zero delay delivers immediately, and a negative delay stops the timer.
 func (s *chanState) rearm(d time.Duration, period time.Duration) bool {
+	if s == nil {
+		panic("timeshim: Stop or Reset of an uninitialized timer")
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	pending := s.pending
@@ -222,6 +225,9 @@ func (s *chanState) resetWrapped(at time.Time, d time.Duration) {
 // the clock's time at once. On a direct Fake the target is compared with the
 // clock's time and armed in one step, so a concurrent advance cannot move it.
 func (s *chanState) rearmAt(at time.Time) bool {
+	if s == nil {
+		panic("timeshim: Stop or Reset of an uninitialized timer")
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	pending := s.pending
