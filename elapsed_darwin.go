@@ -21,5 +21,7 @@ var clockGettimeAddr uintptr
 
 //go:cgo_import_dynamic libc_clock_gettime clock_gettime "/usr/lib/libSystem.B.dylib"
 
+// libcCall takes the address of the function and its three arguments.
+//
 //go:linkname libcCall syscall.syscall
-func libcCall(fn, a1, a2, a3 uintptr) (r1, r2 uintptr, err syscall.Errno)
+func libcCall(_, _, _, _ uintptr) (r1, r2 uintptr, err syscall.Errno)
